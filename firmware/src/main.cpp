@@ -53,6 +53,7 @@ struct Settings {
   int briDay = 80, briNight = 8;  // percent
   int nightFrom = 23, nightTo = 7;
   int secClock = 20, secWeather = 10, secNews = 10, newsPerCycle = 3;
+  int briefFrom = 8, briefTo = 12, secBrief = 15;  // morning brief window (hours) and dwell
   String hostname = "smalltv";
   bool staticIp = false;
   String ip, mask, gw, dns1, dns2;
@@ -75,6 +76,9 @@ void loadSettings() {
   cfg.secWeather = prefs.getInt("twx", 10);
   cfg.secNews = prefs.getInt("tnews", 10);
   cfg.newsPerCycle = prefs.getInt("nnews", 3);
+  cfg.briefFrom = prefs.getInt("bfrom", 8);
+  cfg.briefTo = prefs.getInt("bto", 12);
+  cfg.secBrief = prefs.getInt("tbrief", 15);
   cfg.hostname = prefs.getString("host", "smalltv");
   cfg.staticIp = prefs.getBool("sip", false);
   cfg.ip = prefs.getString("ip", "");
@@ -106,6 +110,9 @@ void saveSettings() {
   prefs.putInt("twx", cfg.secWeather);
   prefs.putInt("tnews", cfg.secNews);
   prefs.putInt("nnews", cfg.newsPerCycle);
+  prefs.putInt("bfrom", cfg.briefFrom);
+  prefs.putInt("bto", cfg.briefTo);
+  prefs.putInt("tbrief", cfg.secBrief);
   prefs.putString("host", cfg.hostname);
   prefs.putBool("sip", cfg.staticIp);
   prefs.putString("ip", cfg.ip);
@@ -165,18 +172,25 @@ void crashGuard() {
 // ---------- Data from the server ----------
 struct Day { String d, icon; int max = 0, min = 0; };
 struct News { String title, summary, src; time_t ts = 0; };
+struct Alert { int lvl = 1; String ph, txt; time_t from = 0, to = 0; };
+struct Holiday { String d, n; };
 struct Data {
   bool hasWeather = false;
   String city, icon, desc, sunrise, sunset;
   int t = 0, min = 0, max = 0, hum = -1, wind = -1, pop = -1;
+  String rainText, rainKind;  // "Дождь с ~15:00", rain|snow|storm; empty = no rain in 12 h
+  bool rainNow = false;
   std::vector<Day> days;
   std::vector<News> news;
+  std::vector<Alert> alerts;
+  std::vector<Holiday> hol;
+  String briefDay, briefText;
   time_t fetchedAt = 0;
   String error;  // last fetch error, "" when the last fetch worked
 };
 // `data` and the cfg.server / cfg.token strings are shared with the fetch task (core 0):
-// touch them only while holding dataMutex.
-Data data;
+// touch them only while holding dataMutex. `view` is the main loop's own copy (core 1 only).
+Data data, view;
 std::mutex dataMutex;
 volatile bool fetchNow = true;
 
@@ -202,6 +216,12 @@ bool parsePayload(const String& body, Data& out) {
     out.pop = w["pop"] | -1;
     out.sunrise = w["sunrise"] | "";
     out.sunset = w["sunset"] | "";
+    JsonObject r = w["rain"];
+    if (!r.isNull()) {
+      out.rainText = r["text"] | "";
+      out.rainKind = r["kind"] | "rain";
+      out.rainNow = r["now"] | false;
+    }
     for (JsonObject d : w["days"].as<JsonArray>()) {
       Day day;
       day.d = d["d"] | "";
@@ -218,6 +238,21 @@ bool parsePayload(const String& body, Data& out) {
     item.src = n["src"] | "";
     item.ts = n["ts"] | 0;
     if (item.title.length()) out.news.push_back(item);
+  }
+  for (JsonObject a : doc["al"].as<JsonArray>()) {
+    Alert al;
+    al.lvl = constrain((int)(a["lvl"] | 1), 1, 3);
+    al.ph = a["ph"] | "";
+    al.txt = a["txt"] | "";
+    al.from = a["from"] | 0;
+    al.to = a["to"] | 0;
+    out.alerts.push_back(al);
+  }
+  for (JsonObject h : doc["hol"].as<JsonArray>()) out.hol.push_back({h["d"] | "", h["n"] | ""});
+  JsonObject b = doc["brief"];
+  if (!b.isNull()) {
+    out.briefDay = b["d"] | "";
+    out.briefText = b["t"] | "";
   }
   out.fetchedAt = time(nullptr);
   return true;
@@ -269,9 +304,15 @@ void fetchTask(void*) {
 
 // ---------- Display and fonts ----------
 LGFX tft;
-LGFX_Sprite strip(&tft);
+LGFX_Sprite strip(&tft);  // 240 x stripH band, the whole screen is drawn band by band
+LGFX_Sprite anim(&tft);   // the animated weather icon area
+LGFX_Sprite* cv = &strip;  // canvas the draw functions paint on
 int stripH = 80;
-int oy = 0;  // y of the strip being drawn, in screen coordinates
+int ox = 0, oy = 0;  // screen position of the canvas' top-left corner
+
+// Animated icon area on the weather screen.
+static const int AX = 136, AY = 34, AW = 100, AH = 84;
+bool animOk = false;
 
 struct Font {
   lgfx::PointerWrapper src;
@@ -281,16 +322,23 @@ struct Font {
 Font fClock, fTemp, fH1, fBody, fSmall, fSmallM, iBig, iMid, iSmall;
 
 void use(Font& f, uint32_t color) {
-  strip.setFont(&f.vlw);
-  strip.setTextColor(color);
+  cv->setFont(&f.vlw);
+  cv->setTextColor(color);
 }
 
 void text(const String& s, int x, int y, textdatum_t datum = textdatum_t::baseline_left) {
-  strip.setTextDatum(datum);
-  strip.drawString(s.c_str(), x, y - oy);
+  cv->setTextDatum(datum);
+  cv->drawString(s.c_str(), x - ox, y - oy);
 }
-int width(const String& s) { return strip.textWidth(s.c_str()); }
-void rect(int x, int y, int w, int h, uint32_t c) { strip.fillRect(x, y - oy, w, h, c); }
+int width(const String& s) { return cv->textWidth(s.c_str()); }
+void rect(int x, int y, int w, int h, uint32_t c) { cv->fillRect(x - ox, y - oy, w, h, c); }
+void wline(float x0, float y0, float x1, float y1, float r, uint32_t c) { cv->drawWideLine(x0 - ox, y0 - oy, x1 - ox, y1 - oy, r, c); }
+void dot(float x, float y, float r, uint32_t c) { cv->fillSmoothCircle(x - ox, y - oy, r, c); }
+void glyph(Font& f, const char* g, int x, int y, uint32_t c) {
+  use(f, c);
+  cv->setTextDatum(textdatum_t::middle_center);
+  cv->drawString(g, x - ox, y - oy);
+}
 
 // Text with extra letter spacing, centred on x.
 void spaced(const String& s, int cx, int y, int spacing) {
@@ -358,35 +406,164 @@ const char* iconGlyph(const String& name) {
   return ICON_CLOUD;
 }
 
-// Weather icon centred on (cx, cy). "partly" = cloud with a small orange sun behind it.
+// Small static weather icon centred on (cx, cy). "partly" = cloud with a small sun behind it.
 void weatherIcon(const String& name, int cx, int cy, Font& big, Font& small, int size) {
-  strip.setTextDatum(textdatum_t::middle_center);
   if (name == "partly" || name == "partly_n") {
-    use(small, name == "partly" ? C_ACCENT : C_MUTED);
-    strip.drawString(name == "partly" ? ICON_SUN : ICON_MOON, cx - size / 4, cy - size / 4 - oy);
-    use(big, C_FG);
-    strip.drawString(ICON_CLOUD, cx + size / 10, cy + size / 10 - oy);
+    glyph(small, name == "partly" ? ICON_SUN : ICON_MOON, cx - size / 4, cy - size / 4, name == "partly" ? C_ACCENT : C_MUTED);
+    glyph(big, ICON_CLOUD, cx + size / 10, cy + size / 10, C_FG);
     return;
   }
-  use(big, name == "sun" ? C_ACCENT : C_FG);
-  strip.drawString(iconGlyph(name), cx, cy - oy);
+  glyph(big, iconGlyph(name), cx, cy, name == "sun" ? C_ACCENT : C_FG);
+}
+
+// ---------- Animated weather icon (big, on the weather screen) ----------
+static constexpr uint32_t C_RAIN = 0x6FB7FF;
+static constexpr uint32_t C_BOLT = 0xFFD23F;
+float frac(float x) { return x - floorf(x); }
+uint32_t mix(uint32_t a, uint32_t b, float t) {
+  t = constrain(t, 0.f, 1.f);
+  auto ch = [&](int s) { return (uint32_t)(((a >> s) & 255) * (1 - t) + ((b >> s) & 255) * t) << s; };
+  return ch(16) | ch(8) | ch(0);
+}
+
+// Outline sun like the Tabler glyph, with slowly turning, breathing rays.
+void sunAnim(float cx, float cy, float r, uint32_t ms) {
+  dot(cx, cy, r + 0.8f, C_ACCENT);
+  dot(cx, cy, r - 2.4f, C_BG);
+  float rot = ms * 0.012f * DEG_TO_RAD, grow = 1.5f * sinf(ms / 700.f);
+  for (int i = 0; i < 8; i++) {
+    float a = rot + i * PI / 4, r0 = r + 4.5f, r1 = r * 1.75f + grow;
+    wline(cx + r0 * cosf(a), cy + r0 * sinf(a), cx + r1 * cosf(a), cy + r1 * sinf(a), r * 0.17f, C_ACCENT);
+  }
+}
+
+// Falling streaks / flakes under a cloud whose bottom edge is at y0.
+void precip(float cx, float y0, uint32_t ms, int cols, float period, bool snow) {
+  float fall = AY + AH - 4 - y0;
+  for (int c = 0; c < cols; c++) {
+    float x = cx + (c - (cols - 1) / 2.f) * (snow ? 11 : 12);
+    for (int k = 0; k < 2; k++) {
+      float p = frac(ms / period + c * 0.37f + k * 0.5f);
+      float y = y0 + p * fall;
+      uint32_t col = mix(snow ? C_FG : C_RAIN, C_BG, p > 0.75f ? (p - 0.75f) * 4 : 0);
+      if (snow) dot(x + 3 * sinf(ms / 400.f + c + k * 2), y, 2.1f, col);
+      else wline(x - p * 4, y, x - p * 4 - 2, y + 6, 1.3f, col);
+    }
+  }
+}
+
+void weatherAnim(const String& name, int cx, int cy, uint32_t ms) {
+  float drift = 3.5f * sinf(ms / 1000.f);
+  if (name == "sun") { sunAnim(cx, cy, 13, ms); return; }
+  if (name == "moon") {
+    glyph(iBig, ICON_MOON, cx - 6, cy + 2, C_FG);
+    const float sx[] = {18, 26, 6}, sy[] = {-20, 2, -30}, per[] = {2100, 2900, 3700};
+    for (int i = 0; i < 3; i++) {
+      float tw = (sinf(ms / per[i] * 2 * PI) + 1) / 2;
+      uint32_t c = mix(C_TRACK, C_FG, tw);
+      float s = 1.5f + 2.f * tw;
+      wline(cx + sx[i] - s, cy + sy[i], cx + sx[i] + s, cy + sy[i], 0.9f, c);
+      wline(cx + sx[i], cy + sy[i] - s, cx + sx[i], cy + sy[i] + s, 0.9f, c);
+    }
+    return;
+  }
+  if (name == "partly" || name == "partly_n") {
+    if (name == "partly") sunAnim(cx - 14, cy - 14, 7.5f, ms);
+    else glyph(iMid, ICON_MOON, cx - 14, cy - 14, C_MUTED);
+    glyph(iBig, ICON_CLOUD, cx + 6 + drift, cy + 6, C_FG);
+    return;
+  }
+  if (name == "fog") {
+    for (int i = 0; i < 4; i++) {
+      float y = cy - 15 + i * 10, len = i % 2 ? 34 : 44, x = cx - len / 2 + 6 * sinf(ms / 1800.f + i * 1.3f);
+      wline(x, y, x + len, y, 2.2f, i % 2 ? C_MUTED : C_FG);
+    }
+    return;
+  }
+  if (name == "rain" || name == "storm" || name == "snow") {
+    glyph(iBig, ICON_CLOUD, cx + drift * 0.5f, cy - 12, C_FG);
+    float bottom = cy + 3;
+    if (name == "snow") precip(cx, bottom, ms, 4, 1800, true);
+    else precip(cx, bottom, ms, name == "storm" ? 2 : 3, name == "storm" ? 700 : 520, false);
+    if (name == "storm") {
+      uint32_t p = ms % 3200;
+      if (p < 110 || (p > 230 && p < 330)) {
+        int x = cx, y = bottom + 2;
+        cv->fillTriangle(x + 5 - ox, y - oy, x - 6 - ox, y + 15 - oy, x + 2 - ox, y + 13 - oy, C_BOLT);
+        cv->fillTriangle(x - 2 - ox, y + 11 - oy, x + 6 - ox, y + 11 - oy, x - 4 - ox, y + 30 - oy, C_BOLT);
+      }
+    }
+    return;
+  }
+  // cloud: two clouds drifting against each other
+  glyph(iMid, ICON_CLOUD, cx - 22 - drift, cy - 16, C_MUTED);
+  glyph(iBig, ICON_CLOUD, cx + 4 + drift, cy + 4, C_FG);
 }
 
 // ---------- Screens ----------
-enum Screen { S_CLOCK, S_WEATHER, S_NEWS };
+enum Screen { S_CLOCK = 0, S_WEATHER = 1, S_NEWS = 2, S_BRIEF = 4, S_ALERT = 5 };
 Screen screen = S_CLOCK;
-uint32_t screenSince = 0;
-int newsIdx = 0, newsShownThisCycle = 0;
+uint32_t screenSince = 0, screenGen = 0;  // screenGen changes on every screen switch
+void goScreen(Screen s) { screen = s; screenSince = millis(); screenGen++; }
+int newsIdx = 0, newsShownThisCycle = 0, alertIdx = 0;
 bool apMode = false;
 bool wifiStarted = false;
+// Test hooks for /screen.bmp: fixed animation phase, forced icon, demo data.
+int32_t animPhase = -1;
+String iconForce;
 
 const char* DOW_UP[] = {"ВОСКРЕСЕНЬЕ", "ПОНЕДЕЛЬНИК", "ВТОРНИК", "СРЕДА", "ЧЕТВЕРГ", "ПЯТНИЦА", "СУББОТА"};
+const char* DOW_SHORT[] = {"вс", "пн", "вт", "ср", "чт", "пт", "сб"};
 const char* MONTHS[] = {"января", "февраля", "марта", "апреля", "мая", "июня",
                         "июля", "августа", "сентября", "октября", "ноября", "декабря"};
+const char* LEVEL_NAME[] = {"", "Жёлтый уровень", "Оранжевый уровень", "Красный уровень"};
+const uint32_t LEVEL_COLOR[] = {C_MUTED, 0xFFD23F, 0xFF8A3D, 0xFF453A};
 
 bool timeValid(tm& t) { return getLocalTime(&t, 0) && t.tm_year > 120; }
+uint32_t animMs() { return animPhase >= 0 ? (uint32_t)animPhase : millis(); }
 
 String temp(int t) { return String(t) + "°"; }
+
+String isoDay(time_t ts) {
+  tm t;
+  localtime_r(&ts, &t);
+  char b[11];
+  strftime(b, sizeof b, "%Y-%m-%d", &t);
+  return b;
+}
+
+// "Сегодня: День Конституции" / "Завтра праздник: …" or "".
+String holidayLine(const Data& d) {
+  if (d.hol.empty() || time(nullptr) < 1700000000) return "";
+  time_t now = time(nullptr);
+  String today = isoDay(now), tomorrow = isoDay(now + 86400);
+  for (auto& h : d.hol) if (h.d == today) return "Сегодня праздник: " + h.n;
+  for (auto& h : d.hol) if (h.d == tomorrow) return "Завтра праздник: " + h.n;
+  return "";
+}
+
+// Warnings that have not expired yet, most severe first (the server sorts them).
+int activeAlerts(const Data& d) {
+  time_t now = time(nullptr);
+  int n = 0;
+  for (auto& a : d.alerts) if (now < 1700000000 || a.to > now) n++;
+  return n;
+}
+int topLevel(const Data& d) {
+  time_t now = time(nullptr);
+  int lvl = 0;
+  for (auto& a : d.alerts) if (now < 1700000000 || a.to > now) lvl = max(lvl, a.lvl);
+  return lvl;
+}
+
+bool briefToday(const Data& d) {
+  tm t;
+  return d.briefText.length() && timeValid(t) && d.briefDay == isoDay(time(nullptr));
+}
+bool briefWindow() {
+  tm t;
+  return timeValid(t) && t.tm_hour >= cfg.briefFrom && t.tm_hour < cfg.briefTo;
+}
 
 void drawClock(const Data& d) {
   tm t;
@@ -402,21 +579,44 @@ void drawClock(const Data& d) {
   use(fBody, C_FG);
   if (ok) text(String(t.tm_mday) + " " + MONTHS[t.tm_mon], 120, 162, textdatum_t::baseline_center);
 
+  String hol = holidayLine(d);
+  if (hol.length()) {
+    use(fSmall, C_ACCENT);
+    auto l = wrap(hol, 186, 1);
+    String s = l.empty() ? "" : l[0];
+    int x = 120 - (width(s) + 20) / 2;
+    use(iSmall, C_ACCENT);
+    text(ICON_CONFETTI, x, 182);
+    use(fSmall, C_ACCENT);
+    text(s, x + 20, 182);
+  }
+
   if (d.hasWeather) {
+    int y = hol.length() ? 201 : 198;
     use(fSmall, C_MUTED);
-    String w = temp(d.t) + "  " + d.city;
+    String w = temp(d.t) + "  " + (d.rainText.length() ? d.rainText : d.city);
     int iw = 20, tw = width(w);
     int x = 120 - (iw + tw) / 2;
-    String ic = d.icon == "partly" ? "sun" : d.icon == "partly_n" ? "moon" : d.icon;
-    use(iSmall, d.icon == "sun" || d.icon == "partly" ? C_ACCENT : C_MUTED);
-    text(iconGlyph(ic), x, 198);
-    use(fSmall, C_MUTED);
-    text(w, x + iw, 198);
+    if (d.rainText.length()) {
+      use(iSmall, C_RAIN);
+      text(ICON_UMBRELLA, x, y);
+    } else {
+      String ic = d.icon == "partly" ? "sun" : d.icon == "partly_n" ? "moon" : d.icon;
+      use(iSmall, d.icon == "sun" || d.icon == "partly" ? C_ACCENT : C_MUTED);
+      text(iconGlyph(ic), x, y);
+    }
+    use(fSmall, d.rainText.length() ? C_FG : C_MUTED);
+    text(w, x + iw, y);
   }
 
   rect(30, 214, 180, 3, C_TRACK);
   if (ok) rect(30, 214, 180 * t.tm_sec / 59, 3, C_ACCENT);
 
+  int lvl = topLevel(d);
+  if (lvl) {
+    use(iSmall, LEVEL_COLOR[lvl]);
+    text(ICON_ALERT, 18, 30);
+  }
   if (wifiStarted && WiFi.status() != WL_CONNECTED) {
     use(iSmall, C_ACCENT);
     text(ICON_WIFI_OFF, 222, 30, textdatum_t::baseline_right);
@@ -444,6 +644,11 @@ void drawWeather(const Data& d) {
   use(fSmall, C_MUTED);
   String head = upper(d.city.length() ? d.city : String("Погода"));
   text(head + " · AEMET", 20, 30);
+  int lvl = topLevel(d);
+  if (lvl) {
+    use(iSmall, LEVEL_COLOR[lvl]);
+    text(ICON_ALERT, 222, 30, textdatum_t::baseline_right);
+  }
   if (!d.hasWeather) {
     use(fBody, C_FG);
     text("Нет данных о погоде", 20, 110);
@@ -453,24 +658,34 @@ void drawWeather(const Data& d) {
   }
   use(fTemp, C_FG);
   text(temp(d.t), 16, 108);
-  weatherIcon(d.icon, 182, 78, iBig, iMid, 58);
+  weatherAnim(iconForce.length() ? iconForce : d.icon, 182, 78, animMs());
 
+  bool rain = d.rainText.length();
   use(fBody, C_FG);
   auto desc = wrap(d.desc, 200, 1);
-  if (!desc.empty()) text(desc[0], 20, 136);
+  if (!desc.empty()) text(desc[0], 20, rain ? 134 : 136);
+  int y = 158;
+  if (rain) {
+    use(iSmall, C_RAIN);
+    text(ICON_UMBRELLA, 20, 154);
+    use(fSmall, C_FG);
+    text(d.rainText, 40, 154);
+    y = 172;
+  }
   use(fSmall, C_MUTED);
   String det = "мин " + temp(d.min) + " · макс " + temp(d.max);
   if (d.wind >= 0) det += " · " + String(d.wind) + " км/ч";
-  text(det, 20, 158);
+  text(det, 20, y);
 
+  int sh = rain ? 4 : 0;
   int n = min<int>(4, d.days.size());
   for (int i = 0; i < n; i++) {
     int cx = 20 + 200 * (2 * i + 1) / 8;
     use(fSmall, C_MUTED);
-    text(d.days[i].d, cx, 188, textdatum_t::baseline_center);
-    weatherIcon(d.days[i].icon, cx, 206, iMid, iSmall, 24);
+    text(d.days[i].d, cx, 188 + sh, textdatum_t::baseline_center);
+    weatherIcon(d.days[i].icon, cx, 206 + sh, iMid, iSmall, 24);
     use(fSmall, C_FG);
-    text(temp(d.days[i].max), cx, 232, textdatum_t::baseline_center);
+    text(temp(d.days[i].max), cx, 232 + sh, textdatum_t::baseline_center);
   }
 }
 
@@ -516,6 +731,65 @@ void drawNews(const Data& d) {
   text(foot, 20, 230);
 }
 
+void drawBrief(const Data& d) {
+  use(iSmall, C_ACCENT);
+  text(ICON_COFFEE, 20, 28);
+  use(fSmall, C_MUTED);
+  text("ДОБРОЕ УТРО", 40, 28);
+  tm t;
+  if (timeValid(t)) text(String(t.tm_mday) + " " + MONTHS[t.tm_mon], 220, 28, textdatum_t::baseline_right);
+  rect(20, 38, 28, 3, C_ACCENT);
+  use(fBody, C_FG);
+  int y = 66;
+  for (auto& l : wrap(d.briefText.length() ? d.briefText : String("Сводка ещё не готова"), 200, 8)) { text(l, 20, y); y += 21; }
+  use(fSmall, C_MUTED);
+  text("Claude · AEMET", 20, 232);
+}
+
+// "до 18:00" for a running warning, "с 22:00 сб до 06:00 вс" for an upcoming one.
+String alertWhen(const Alert& a) {
+  auto hm = [](time_t ts, bool withDay) {
+    if (ts % 60 == 59) ts++;  // AEMET ends periods at hh:59:59
+    tm t;
+    localtime_r(&ts, &t);
+    char b[8];
+    snprintf(b, sizeof b, "%02d:%02d", t.tm_hour, t.tm_min);
+    return String(b) + (withDay ? String(" ") + DOW_SHORT[t.tm_wday] : String(""));
+  };
+  time_t now = time(nullptr);
+  bool otherDay = isoDay(a.to - 1) != isoDay(now);
+  if (a.from <= now) return "до " + hm(a.to, otherDay);
+  return "с " + hm(a.from, isoDay(a.from) != isoDay(now)) + " до " + hm(a.to, otherDay);
+}
+
+void drawAlert(const Data& d) {
+  std::vector<const Alert*> list;
+  time_t now = time(nullptr);
+  for (auto& a : d.alerts) if (now < 1700000000 || a.to > now) list.push_back(&a);
+  use(fSmall, C_MUTED);
+  text("ПРЕДУПРЕЖДЕНИЕ AEMET", 20, 28);
+  if (list.empty()) {
+    use(fBody, C_FG);
+    text("Предупреждений нет", 20, 110);
+    return;
+  }
+  const Alert& a = *list[alertIdx % list.size()];
+  if (list.size() > 1) text(String(alertIdx % list.size() + 1) + "/" + String(list.size()), 220, 28, textdatum_t::baseline_right);
+  uint32_t col = LEVEL_COLOR[a.lvl];
+  rect(20, 38, 28, 3, col);
+  glyph(iMid, ICON_ALERT, 32, 66, col);
+  use(fH1, C_FG);
+  auto ph = wrap(a.ph, 168, 1);
+  if (!ph.empty()) text(ph[0], 52, 73);
+  use(fBody, col);
+  text(LEVEL_NAME[a.lvl], 20, 104);
+  use(fSmall, C_MUTED);
+  text(alertWhen(a), 20, 124);
+  use(fSmall, C_FG);
+  int y = 150;
+  for (auto& l : wrap(a.txt, 200, 5)) { text(l, 20, y); y += 18; }
+}
+
 void drawSetup() {
   use(fH1, C_FG);
   text("Настройка Wi-Fi", 20, 50);
@@ -546,30 +820,65 @@ void drawHold() {
   rect(30, 216, 180 * min<uint32_t>(held, 10000) / 10000, 3, C_ACCENT);
 }
 
+bool showSetup() { return apMode && wifiStarted && (forceAp || WiFi.status() != WL_CONNECTED); }
+
+void drawScreen(bool setup) {
+  if (setup) drawSetup();
+  else if (screen == S_CLOCK) drawClock(view);
+  else if (screen == S_WEATHER) drawWeather(view);
+  else if (screen == S_BRIEF) drawBrief(view);
+  else if (screen == S_ALERT) drawAlert(view);
+  else drawNews(view);
+  drawHold();
+}
+
+void refreshView() {
+  std::lock_guard<std::mutex> lock(dataMutex);
+  view = data;
+}
+
 void render() {
-  Data snapshot;
-  {
-    std::lock_guard<std::mutex> lock(dataMutex);
-    snapshot = data;
-  }
+  refreshView();
+  cv = &strip;
+  ox = 0;
+  bool setup = showSetup();
   for (oy = 0; oy < 240; oy += stripH) {
     strip.fillScreen(C_BG);
-    if (apMode && wifiStarted && (forceAp || WiFi.status() != WL_CONNECTED)) drawSetup();
-    else if (screen == S_CLOCK) drawClock(snapshot);
-    else if (screen == S_WEATHER) drawWeather(snapshot);
-    else drawNews(snapshot);
-    drawHold();
+    drawScreen(setup);
     strip.pushSprite(0, oy);
   }
 }
 
+// Redraw only the icon area of the weather screen (everything in it, clipped), ~14 fps.
+void renderAnim() {
+  if (!animOk || screen != S_WEATHER || !view.hasWeather || showSetup() || holdMs() >= 3000) return;
+  cv = &anim;
+  ox = AX;
+  oy = AY;
+  anim.fillScreen(C_BG);
+  drawScreen(false);
+  anim.pushSprite(AX, AY);
+  cv = &strip;
+  ox = oy = 0;
+}
+
 // Stream what is on screen as a 24-bit BMP (top-down), strip by strip.
-void sendScreenshot(WebServer& srv, bool setup) {
-  Data snapshot;
-  {
-    std::lock_guard<std::mutex> lock(dataMutex);
-    snapshot = data;
+void sendScreenshot(WebServer& srv, bool setup, bool demo) {
+  refreshView();
+  if (demo) {
+    time_t now = time(nullptr);
+    view.rainText = "Дождь с ~14:00";
+    view.hol.insert(view.hol.begin(), Holiday{isoDay(now + 86400), "День Конституции"});
+    if (view.alerts.empty()) {
+      Alert a;
+      a.lvl = 2; a.ph = "Волнение на море"; a.txt = "Западный ветер 62–74 км/ч, волны 4–5 м.";
+      a.from = now - 600; a.to = now + 7 * 3600;
+      view.alerts.push_back(a);
+    }
+    if (!view.briefText.length()) { view.briefDay = isoDay(now); view.briefText = "До 17°, облачно, после обеда дождь. Жёлтое предупреждение: волны до 4 м до 18:00. В мире: переговоры COP31 завершились без соглашения."; }
   }
+  cv = &strip;
+  ox = 0;
   const uint32_t rowBytes = 240 * 3, imgBytes = rowBytes * 240;
   uint8_t hdr[54] = {'B', 'M'};
   auto put32 = [&](int off, uint32_t v) { memcpy(hdr + off, &v, 4); };
@@ -581,10 +890,7 @@ void sendScreenshot(WebServer& srv, bool setup) {
   std::vector<uint8_t> row(rowBytes);
   for (oy = 0; oy < 240; oy += stripH) {
     strip.fillScreen(C_BG);
-    if (setup) drawSetup();
-    else if (screen == S_CLOCK) drawClock(snapshot);
-    else if (screen == S_WEATHER) drawWeather(snapshot);
-    else drawNews(snapshot);
+    drawScreen(setup);
     for (int y = 0; y < stripH && oy + y < 240; y++) {
       for (int x = 0; x < 240; x++) {
         auto c = strip.readPixelRGB(x, y);
@@ -596,30 +902,50 @@ void sendScreenshot(WebServer& srv, bool setup) {
   }
 }
 
-size_t newsCount() {
-  std::lock_guard<std::mutex> lock(dataMutex);
-  return data.news.size();
-}
-
+// Rotation: clock -> [morning brief] -> weather -> [warnings] -> news x N -> clock.
 void nextScreen() {
-  if (screen == S_CLOCK) {
-    screen = S_WEATHER;
-  } else if (screen == S_WEATHER) {
-    if (newsCount()) { screen = S_NEWS; newsShownThisCycle = 1; } else screen = S_CLOCK;
-  } else {
-    newsIdx++;
-    if (++newsShownThisCycle > cfg.newsPerCycle || newsCount() == 0) screen = S_CLOCK;
+  {
+    std::lock_guard<std::mutex> lock(dataMutex);
+    view = data;
+  }
+  bool hasNews = !view.news.empty();
+  int nAlerts = activeAlerts(view);
+  switch (screen) {
+    case S_CLOCK:
+      screen = briefWindow() && briefToday(view) ? S_BRIEF : S_WEATHER;
+      break;
+    case S_BRIEF:
+      screen = S_WEATHER;
+      break;
+    case S_WEATHER:
+      if (nAlerts) { screen = S_ALERT; alertIdx = 0; break; }
+      // fall through
+    case S_ALERT:
+      if (screen == S_ALERT && ++alertIdx < nAlerts) break;
+      if (hasNews && cfg.newsPerCycle > 0) { screen = S_NEWS; newsShownThisCycle = 1; } else screen = S_CLOCK;
+      break;
+    default:
+      newsIdx++;
+      if (++newsShownThisCycle > cfg.newsPerCycle || !hasNews) screen = S_CLOCK;
   }
   screenSince = millis();
+  screenGen++;
 }
 
 void rotate() {
-  uint32_t dwell = 1000UL * (screen == S_CLOCK ? cfg.secClock : screen == S_WEATHER ? cfg.secWeather : cfg.secNews);
-  if (millis() - screenSince >= dwell) nextScreen();
+  int sec = screen == S_CLOCK ? cfg.secClock : screen == S_WEATHER ? cfg.secWeather
+          : screen == S_BRIEF ? cfg.secBrief : screen == S_ALERT ? cfg.secWeather : cfg.secNews;
+  if (millis() - screenSince >= 1000UL * sec) nextScreen();
 }
 
-// ---------- Brightness ----------
-void applyBrightness() {
+// ---------- Brightness and transitions ----------
+int curBri = -1;
+void setBri(int v) {
+  v = constrain(v, 0, 255);
+  if (v != curBri) { curBri = v; tft.setBrightness(v); }
+}
+
+int targetBri() {
   tm t;
   int pct = cfg.briDay;
   if (timeValid(t)) {
@@ -627,7 +953,30 @@ void applyBrightness() {
                                              : (t.tm_hour >= cfg.nightFrom && t.tm_hour < cfg.nightTo);
     if (night) pct = cfg.briNight;
   }
-  tft.setBrightness(constrain(pct, 0, 100) * 255 / 100);
+  return constrain(pct, 0, 100) * 255 / 100;
+}
+void applyBrightness() { setBri(targetBri()); }
+
+// Backlight fade with perceptual (square-law) easing.
+void fade(int from, int to, int ms) {
+  float a = sqrtf(max(from, 0)), b = sqrtf(max(to, 0));
+  int steps = max(1, ms / 12);
+  for (int i = 1; i <= steps; i++) {
+    float t = (float)i / steps;
+    t = t * t * (3 - 2 * t);
+    float v = a + (b - a) * t;
+    setBri((int)(v * v + 0.5f));
+    delay(12);
+    esp_task_wdt_reset();
+  }
+}
+
+// Screen change: fade the old screen out, draw the new one in the dark, fade it in.
+void transition() {
+  int target = targetBri();
+  fade(curBri < 0 ? target : curBri, 0, 140);
+  render();
+  fade(0, target, 240);
 }
 
 // ---------- Touch pad ----------
@@ -664,8 +1013,7 @@ void touchPoll() {
   }
   if (pressed && touchDown && !longFired && millis() - touchDownAt > 800) {
     longFired = true;
-    screen = S_CLOCK;
-    screenSince = millis();
+    goScreen(S_CLOCK);
     fetchNow = true;
   }
   if (!pressed && touchDown) {
@@ -737,6 +1085,12 @@ void handleRoot() {
   numField(h, "Новость", "tnews", cfg.secNews);
   h += "</div><div>";
   numField(h, "Новостей за круг", "nnews", cfg.newsPerCycle);
+  h += "</div></div><h2>Утренняя сводка Claude</h2><div class=row><div>";
+  numField(h, "Показывать с, ч", "bfrom", cfg.briefFrom);
+  h += "</div><div>";
+  numField(h, "до, ч", "bto", cfg.briefTo);
+  h += "</div><div>";
+  numField(h, "Секунд на экране", "tbrief", cfg.secBrief);
   h += "</div></div><h2>Яркость, %</h2><div class=row><div>";
   numField(h, "Днём", "bday", cfg.briDay);
   h += "</div><div>";
@@ -816,6 +1170,9 @@ void handleSave() {
   cfg.secWeather = num("twx", cfg.secWeather, 3, 3600);
   cfg.secNews = num("tnews", cfg.secNews, 3, 3600);
   cfg.newsPerCycle = num("nnews", cfg.newsPerCycle, 0, 20);
+  cfg.briefFrom = num("bfrom", cfg.briefFrom, 0, 23);
+  cfg.briefTo = num("bto", cfg.briefTo, 1, 24);
+  cfg.secBrief = num("tbrief", cfg.secBrief, 3, 3600);
   cfg.briDay = num("bday", cfg.briDay, 1, 100);
   cfg.briNight = num("bnight", cfg.briNight, 0, 100);
   cfg.nightFrom = num("nfrom", cfg.nightFrom, 0, 23);
@@ -922,9 +1279,16 @@ void webInit() {
   });
   web.on("/screen.bmp", HTTP_GET, [] {
     if (safeMode) { web.send(503, "text/plain", "safe mode"); return; }
+    // s: 0 clock, 1 weather, 2 news, 3 setup, 4 brief, 5 warnings; t: animation phase (ms);
+    // icon: force a weather icon; demo=1: add sample rain, holiday, warning and brief.
+    int s = web.arg("s").toInt();
     bool setup = web.arg("s") == "3";
-    if (web.hasArg("s") && !setup) { screen = (Screen)constrain(web.arg("s").toInt(), 0, 2); screenSince = millis(); }
-    sendScreenshot(web, setup);
+    if (web.hasArg("s") && !setup && (s <= 2 || s == 4 || s == 5)) goScreen((Screen)s);
+    animPhase = web.hasArg("t") ? web.arg("t").toInt() : -1;
+    iconForce = web.arg("icon");
+    sendScreenshot(web, setup, web.arg("demo") == "1");
+    animPhase = -1;
+    iconForce = "";
   });
   web.on("/api/state", HTTP_GET, [] {
     JsonDocument doc;
@@ -975,6 +1339,7 @@ void startAp() {
   apMode = true;
   apSince = millis();
   WiFi.mode(WIFI_AP_STA);  // the STA half is needed for scanning networks
+  WiFi.setSleep(false);
   WiFi.softAP(AP_NAME, apPassword().c_str());
   dns.start(53, "*", WiFi.softAPIP());
 }
@@ -988,6 +1353,7 @@ void wifiInit() {
     startAp();
   } else {
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);  // mains powered: no modem sleep, fewer stalls on a weak signal
     WiFi.setAutoReconnect(true);
     applyStaticIp();
     if (cfg.ssid.length()) {
@@ -1014,6 +1380,7 @@ void wifiService() {
     dns.stop();
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
     apMode = false;
   }
   // Retrying makes the radio hop channels, so do not do it while someone is on the hotspot.
@@ -1024,9 +1391,31 @@ void wifiService() {
 }
 
 // ---------- Main ----------
-uint32_t lastRender = 0, bootAt = 0;
-int lastSecond = -1;
-Screen lastScreen = S_CLOCK;
+uint32_t lastRender = 0, lastAnim = 0, bootAt = 0, lastBriefPoll = 0;
+int lastSecond = -1, briefShownDay = -1;
+uint32_t lastGen = 0;
+
+// Morning brief: poll for it around its start time, jump to it once a day when it arrives.
+void briefService() {
+  tm t;
+  if (!timeValid(t)) return;
+  int m = t.tm_hour * 60 + t.tm_min;
+  bool near = m >= cfg.briefFrom * 60 - 2 && t.tm_hour < cfg.briefTo;
+  if (!near) return;
+  bool have;
+  {
+    std::lock_guard<std::mutex> lock(dataMutex);
+    have = briefToday(data);
+  }
+  if (!have) {
+    if (millis() - lastBriefPoll > 120000) { lastBriefPoll = millis(); fetchNow = true; }
+    return;
+  }
+  if (briefWindow() && briefShownDay != t.tm_yday && !showSetup() && !touchDown) {
+    briefShownDay = t.tm_yday;
+    goScreen(S_BRIEF);
+  }
+}
 
 void setup() {
   esp_task_wdt_init(WDT_TIMEOUT_S, true);
@@ -1039,7 +1428,7 @@ void setup() {
   if (!safeMode) {
     tft.init();
     tft.setRotation(0);
-    tft.setBrightness(cfg.briDay * 255 / 100);
+    setBri(cfg.briDay * 255 / 100);
     tft.fillScreen(TFT_BLACK);
 
     fClock.load(f_clock); fTemp.load(f_temp); fH1.load(f_h1); fBody.load(f_body);
@@ -1049,6 +1438,8 @@ void setup() {
     strip.setColorDepth(16);
     stripH = 80;
     if (!strip.createSprite(240, stripH)) { stripH = 40; strip.createSprite(240, stripH); }
+    anim.setColorDepth(16);
+    animOk = anim.createSprite(AW, AH) != nullptr;
     render();
   }
   feedWdt();
@@ -1078,14 +1469,22 @@ void loop() {
 
   touchPoll();
   rotate();
+  briefService();
   tm t;
   int sec = timeValid(t) ? t.tm_sec : (millis() / 1000) % 60;
-  if (sec != lastSecond || screen != lastScreen || millis() - lastRender > 1000) {
+  if (screenGen != lastGen) {
+    lastGen = screenGen;
     lastSecond = sec;
-    lastScreen = screen;
+    lastRender = millis();
+    if (touchDown && holdMs() >= 3000) render(); else transition();
+  } else if (sec != lastSecond || millis() - lastRender > 1000) {
+    lastSecond = sec;
     lastRender = millis();
     applyBrightness();
     render();
+  } else if (millis() - lastAnim >= 70) {
+    lastAnim = millis();
+    renderAnim();
   }
-  delay(10);
+  delay(5);
 }

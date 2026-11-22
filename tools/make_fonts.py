@@ -23,6 +23,7 @@ ICONS = {
     "rain": 0xEA72, "storm": 0xEA74, "snow": 0xEA73, "fog": 0xECD9,
     "haze_moon": None, "wind": 0xEC34, "droplet": 0xEA97, "umbrella": 0xEBF1,
     "sunrise": 0xEF1C, "sunset": 0xEC31, "wifi_off": 0xECFA, "news": 0xEAFD,
+    "alert": 0xEA06, "confetti": 0xEE46, "coffee": 0xEF0E,
 }
 ICON_CODES = sorted(v for v in ICONS.values() if v)
 

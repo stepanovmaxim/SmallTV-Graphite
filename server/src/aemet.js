@@ -42,11 +42,11 @@ async function aemet(path, key) {
 }
 
 // Local date (YYYY-MM-DD) and hour in Madrid for a JS Date.
-function madrid(date = new Date()) {
+export function madrid(date = new Date()) {
   const p = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
-    timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23",
+    timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   }).formatToParts(date).map((x) => [x.type, x.value]));
-  return { day: `${p.year}-${p.month}-${p.day}`, hour: parseInt(p.hour, 10) };
+  return { day: `${p.year}-${p.month}-${p.day}`, hour: parseInt(p.hour, 10), minute: parseInt(p.minute, 10) };
 }
 
 const num = (v) => (v === "" || v == null || Number.isNaN(Number(v)) ? null : Math.round(Number(v)));
@@ -76,6 +76,35 @@ function hourlyNow(hourly, now) {
     sunrise: d.orto ?? null,
     sunset: d.ocaso ?? null,
   };
+}
+
+// Rain in the next 12 hours from the hourly forecast:
+//   { now: true, text: "Дождь до ~18:00" } or { now: false, text: "Дождь с ~15:00", kind }.
+const mm = (v) => (v === "Ip" ? 0.05 : Number(v) || 0);
+export function rainSoon(hourly, now = new Date()) {
+  const { day, hour } = madrid(now);
+  const cur = `${day} ${String(hour).padStart(2, "0")}`;
+  const hours = [];
+  for (const d of hourly?.[0]?.prediccion?.dia ?? []) {
+    const date = d.fecha?.slice(0, 10);
+    for (const p of d.precipitacion ?? []) {
+      const snow = mm(d.nieve?.find((x) => x.periodo === p.periodo)?.value);
+      const sk = sky(d.estadoCielo?.find((x) => x.periodo === p.periodo)?.value).icon;
+      hours.push({ key: `${date} ${p.periodo}`, hh: p.periodo, wet: mm(p.value) + snow >= 0.1, snow: snow > 0, storm: sk === "storm" });
+    }
+  }
+  hours.sort((a, b) => a.key.localeCompare(b.key));
+  const next = hours.filter((h) => h.key >= cur).slice(0, 12);
+  if (!next.length) return null;
+  const word = (h) => (h.snow ? "Снег" : h.storm ? "Гроза" : "Дождь");
+  const kind = (h) => (h.snow ? "snow" : h.storm ? "storm" : "rain");
+  if (next[0].wet) {
+    const dry = next.find((h) => !h.wet);
+    return { now: true, kind: kind(next[0]), text: dry ? `${word(next[0])} до ~${dry.hh}:00` : `${word(next[0])} весь день` };
+  }
+  const first = next.find((h) => h.wet);
+  if (!first) return null;
+  return { now: false, kind: kind(first), text: `${word(first)} с ~${first.hh}:00` };
 }
 
 async function observation(station, key) {
@@ -126,6 +155,7 @@ export async function getWeather({ key, municipio, station, city }) {
     sunrise: h?.sunrise ?? null,
     sunset: h?.sunset ?? null,
     days: forecast,
+    rain: hourly ? rainSoon(hourly, now) : null,
     source: obs ? "observation" : "forecast",
   };
 }
