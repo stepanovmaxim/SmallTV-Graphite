@@ -1354,6 +1354,9 @@ void wifiInit() {
   } else {
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);  // mains powered: no modem sleep, fewer stalls on a weak signal
+    // With several access points (mesh, repeater) pick the strongest, not the first one found.
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
     WiFi.setAutoReconnect(true);
     applyStaticIp();
     if (cfg.ssid.length()) {
