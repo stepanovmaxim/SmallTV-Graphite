@@ -1343,26 +1343,10 @@ int targetBri() {
 }
 void applyBrightness() { setBri(targetBri()); }
 
-// Backlight fade with perceptual (square-law) easing.
-void fade(int from, int to, int ms) {
-  float a = sqrtf(max(from, 0)), b = sqrtf(max(to, 0));
-  int steps = max(1, ms / 12);
-  for (int i = 1; i <= steps; i++) {
-    float t = (float)i / steps;
-    t = t * t * (3 - 2 * t);
-    float v = a + (b - a) * t;
-    setBri((int)(v * v + 0.5f));
-    delay(12);
-    esp_task_wdt_reset();
-  }
-}
-
-// Screen change: fade the old screen out, draw the new one in the dark, fade it in.
+// Screen change: draw the new screen straight over the old one, backlight stays on.
 void transition() {
-  int target = targetBri();
-  fade(curBri < 0 ? target : curBri, 0, 140);
   render();
-  fade(0, target, 240);
+  applyBrightness();
 }
 
 // ---------- Touch pad ----------
