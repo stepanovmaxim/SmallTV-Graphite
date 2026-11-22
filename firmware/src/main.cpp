@@ -52,6 +52,7 @@ struct Settings {
   String adminPass;  // protects settings and /update when set
   int briDay = 80, briNight = 8;  // percent
   int nightFrom = 23, nightTo = 7;
+  bool nightClock = false;  // at night show only a dim clock
   int secClock = 20, secWeather = 10, secNews = 10, newsPerCycle = 3;
   int briefFrom = 8, briefTo = 12, secBrief = 15;  // morning brief window (hours) and dwell
   String hostname = "smalltv";
@@ -71,6 +72,7 @@ void loadSettings() {
   cfg.briDay = prefs.getInt("bday", 80);
   cfg.briNight = prefs.getInt("bnight", 8);
   cfg.nightFrom = prefs.getInt("nfrom", 23);
+  cfg.nightClock = prefs.getBool("nclk", false);
   cfg.nightTo = prefs.getInt("nto", 7);
   cfg.secClock = prefs.getInt("tclk", 20);
   cfg.secWeather = prefs.getInt("twx", 10);
@@ -105,6 +107,7 @@ void saveSettings() {
   prefs.putInt("bday", cfg.briDay);
   prefs.putInt("bnight", cfg.briNight);
   prefs.putInt("nfrom", cfg.nightFrom);
+  prefs.putBool("nclk", cfg.nightClock);
   prefs.putInt("nto", cfg.nightTo);
   prefs.putInt("tclk", cfg.secClock);
   prefs.putInt("twx", cfg.secWeather);
@@ -520,6 +523,18 @@ const char* LEVEL_NAME[] = {"", "Жёлтый уровень", "Оранжевы
 const uint32_t LEVEL_COLOR[] = {C_MUTED, 0xFFD23F, 0xFF8A3D, 0xFF453A};
 
 bool timeValid(tm& t) { return getLocalTime(&t, 0) && t.tm_year > 120; }
+
+// Night hours from the settings; a tap on the pad wakes the clock for a minute.
+uint32_t nightWakeUntil = 0;
+bool isNight() {
+  tm t;
+  if (!timeValid(t)) return false;
+  return cfg.nightFrom > cfg.nightTo ? (t.tm_hour >= cfg.nightFrom || t.tm_hour < cfg.nightTo)
+                                     : (t.tm_hour >= cfg.nightFrom && t.tm_hour < cfg.nightTo);
+}
+bool nightAwake() { return nightWakeUntil && (int32_t)(nightWakeUntil - millis()) > 0; }
+bool nightFace = false;  // /screen.bmp?night=1 test hook
+bool nightMode() { return nightFace || (cfg.nightClock && isNight() && !nightAwake()); }
 uint32_t animMs() { return animPhase >= 0 ? (uint32_t)animPhase : millis(); }
 
 String temp(int t) { return String(t) + "°"; }
@@ -565,7 +580,24 @@ bool briefWindow() {
   return timeValid(t) && t.tm_hour >= cfg.briefFrom && t.tm_hour < cfg.briefTo;
 }
 
+// Night face: only the time and the date, in grey, nothing that moves except the minutes.
+void drawNightClock() {
+  tm t;
+  bool ok = timeValid(t);
+  use(fClock, 0xB4B4B4);
+  char hm[6];
+  if (ok) snprintf(hm, sizeof hm, "%02d:%02d", t.tm_hour, t.tm_min); else strcpy(hm, "--:--");
+  text(hm, 120, 146, textdatum_t::baseline_center);
+  use(fSmall, 0x5A5A5A);
+  if (ok) text(String(DOW_SHORT[t.tm_wday]) + ", " + String(t.tm_mday) + " " + MONTHS[t.tm_mon], 120, 180, textdatum_t::baseline_center);
+  if (wifiStarted && WiFi.status() != WL_CONNECTED) {
+    use(iSmall, 0x5A5A5A);
+    text(ICON_WIFI_OFF, 222, 30, textdatum_t::baseline_right);
+  }
+}
+
 void drawClock(const Data& d) {
+  if (nightMode()) { drawNightClock(); return; }
   tm t;
   bool ok = timeValid(t);
   use(fSmall, C_MUTED);
@@ -924,6 +956,10 @@ void nextScreen() {
 }
 
 void rotate() {
+  if (nightMode()) {
+    if (screen != S_CLOCK) goScreen(S_CLOCK);
+    return;
+  }
   int sec = screen == S_CLOCK ? cfg.secClock : screen == S_WEATHER ? cfg.secWeather
           : screen == S_BRIEF ? cfg.secBrief : screen == S_ALERT ? cfg.secWeather : cfg.secNews;
   if (millis() - screenSince >= 1000UL * sec) nextScreen();
@@ -936,14 +972,13 @@ void setBri(int v) {
   if (v != curBri) { curBri = v; tft.setBrightness(v); }
 }
 
+// Brightness preview from the settings page (slider moved): shown for a few seconds.
+int previewPct = -1;
+uint32_t previewUntil = 0;
+
 int targetBri() {
-  tm t;
-  int pct = cfg.briDay;
-  if (timeValid(t)) {
-    bool night = cfg.nightFrom > cfg.nightTo ? (t.tm_hour >= cfg.nightFrom || t.tm_hour < cfg.nightTo)
-                                             : (t.tm_hour >= cfg.nightFrom && t.tm_hour < cfg.nightTo);
-    if (night) pct = cfg.briNight;
-  }
+  int pct = isNight() && !nightAwake() ? cfg.briNight : cfg.briDay;
+  if (previewPct >= 0 && (int32_t)(previewUntil - millis()) > 0) pct = previewPct;
   return constrain(pct, 0, 100) * 255 / 100;
 }
 void applyBrightness() { setBri(targetBri()); }
@@ -1009,7 +1044,10 @@ void touchPoll() {
   }
   if (!pressed && touchDown) {
     touchDown = false;
-    if (!longFired && millis() - touchDownAt > 40) nextScreen();
+    if (!longFired && millis() - touchDownAt > 40) {
+      if (nightMode()) { nightWakeUntil = millis() + 60000; goScreen(S_WEATHER); }  // wake for a minute
+      else nextScreen();
+    }
   }
   if (!pressed && !touchDown && v > touchBase) touchBase = (touchBase * 31 + v) / 32;  // slow drift
 }
@@ -1044,6 +1082,7 @@ input{width:100%;box-sizing:border-box;background:#141414;color:#f2f2f2;border:1
 .muted{color:#7a7a7a;font-size:13px}a{color:#ff8a3d}
 button.sec{background:#222;color:#f2f2f2;margin-top:8px}
 button.net{display:block;width:100%;text-align:left;background:#141414;color:#f2f2f2;margin-top:6px;padding:9px}
+.rng{padding:0;accent-color:#ff8a3d}label.chk{color:#f2f2f2;font-size:14px;margin-top:16px}label.chk input{width:auto;margin-right:8px}
 .radios label{display:inline-block;color:#f2f2f2;font-size:14px;margin-right:18px}.radios input{width:auto;margin-right:6px}
 </style></head><body>)";
 
@@ -1082,11 +1121,17 @@ void handleRoot() {
   numField(h, "до, ч", "bto", cfg.briefTo);
   h += "</div><div>";
   numField(h, "Секунд на экране", "tbrief", cfg.secBrief);
-  h += "</div></div><h2>Яркость, %</h2><div class=row><div>";
-  numField(h, "Днём", "bday", cfg.briDay);
-  h += "</div><div>";
-  numField(h, "Ночью", "bnight", cfg.briNight);
-  h += "</div><div>";
+  h += "</div></div><h2>Яркость</h2>";
+  auto slider = [&](const char* label, const char* name, int v, int lo) {
+    h += String("<label>") + label + ": <b id=v_" + name + ">" + v + "</b>%</label><input type=range class=rng name=" + name +
+         " min=" + lo + " max=100 value=" + v + " oninput=bri(this)>";
+  };
+  slider("Днём", "bday", cfg.briDay, 1);
+  slider("Ночью", "bnight", cfg.briNight, 1);
+  h += "<p class=muted>Часы сразу показывают выбранную яркость на несколько секунд.</p>";
+  h += String("<label class=chk><input type=checkbox name=nclk value=1") + (cfg.nightClock ? " checked" : "") +
+       "> Ночной режим: ночью только тусклые часы, без погоды и новостей</label>"
+       "<p class=muted>Касание сенсора ночью показывает остальные экраны на минуту.</p><div class=row><div>";
   numField(h, "Ночь с, ч", "nfrom", cfg.nightFrom);
   h += "</div><div>";
   numField(h, "до, ч", "nto", cfg.nightTo);
@@ -1113,7 +1158,9 @@ void handleRoot() {
   h += "<h2>Прошивка</h2><form method=post action=/update enctype=multipart/form-data>"
        "<input type=file name=fw accept=.bin><button>Обновить</button></form>"
        "<p class=muted><a href=/reboot>Перезагрузить</a></p>"
-       "<script>function toggleIp(){document.getElementById('st').style.display="
+       "<script>let bt;function bri(e){document.getElementById('v_'+e.name).textContent=e.value;"
+       "clearTimeout(bt);bt=setTimeout(()=>fetch('/bri?v='+e.value),120)}"
+       "function toggleIp(){document.getElementById('st').style.display="
        "document.querySelector('input[name=ipm]:checked').value=='static'?'block':'none'}toggleIp();"
        "function scan(){const l=document.getElementById('netlist');l.textContent='Ищу сети…';"
        "fetch('/scan').then(r=>r.json()).then(a=>{const d=document.getElementById('nets');d.innerHTML='';l.innerHTML='';"
@@ -1165,7 +1212,9 @@ void handleSave() {
   cfg.briefTo = num("bto", cfg.briefTo, 1, 24);
   cfg.secBrief = num("tbrief", cfg.secBrief, 3, 3600);
   cfg.briDay = num("bday", cfg.briDay, 1, 100);
-  cfg.briNight = num("bnight", cfg.briNight, 0, 100);
+  cfg.briNight = num("bnight", cfg.briNight, 1, 100);
+  cfg.nightClock = web.hasArg("nclk");
+  previewPct = -1;
   cfg.nightFrom = num("nfrom", cfg.nightFrom, 0, 23);
   cfg.nightTo = num("nto", cfg.nightTo, 0, 23);
   if (web.arg("ssid").length()) {
@@ -1241,6 +1290,13 @@ void webInit() {
     delay(300);
     ESP.restart();
   });
+  web.on("/bri", HTTP_GET, [] {
+    if (!authed()) return;
+    previewPct = constrain(web.arg("v").toInt(), 0, 100);
+    previewUntil = millis() + 4000;
+    setBri(targetBri());
+    web.send(204);
+  });
   web.on("/scan", HTTP_GET, [] {
     if (!authed()) return;
     int n = WiFi.scanNetworks();
@@ -1277,9 +1333,11 @@ void webInit() {
     if (web.hasArg("s") && !setup && (s <= 2 || s == 4 || s == 5)) goScreen((Screen)s);
     animPhase = web.hasArg("t") ? web.arg("t").toInt() : -1;
     iconForce = web.arg("icon");
+    nightFace = web.arg("night") == "1";
     sendScreenshot(web, setup, web.arg("demo") == "1");
     animPhase = -1;
     iconForce = "";
+    nightFace = false;
   });
   web.on("/api/state", HTTP_GET, [] {
     JsonDocument doc;
@@ -1405,7 +1463,7 @@ void briefService() {
     if (millis() - lastBriefPoll > 120000) { lastBriefPoll = millis(); fetchNow = true; }
     return;
   }
-  if (briefWindow() && briefShownDay != t.tm_yday && !showSetup() && !touchDown) {
+  if (briefWindow() && briefShownDay != t.tm_yday && !showSetup() && !touchDown && !nightMode()) {
     briefShownDay = t.tm_yday;
     goScreen(S_BRIEF);
   }
