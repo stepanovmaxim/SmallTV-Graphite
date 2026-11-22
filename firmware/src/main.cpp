@@ -16,6 +16,7 @@
 #include <time.h>
 
 #include <mutex>
+#include <algorithm>
 #include <vector>
 
 #include "board.h"
@@ -27,7 +28,14 @@
 
 static const char* TZ_SPAIN = "CET-1CEST,M3.5.0,M10.5.0/3";
 static const char* AP_NAME = "SmallTV-Graphite";
-static const char* HOSTNAME = "smalltv";
+
+// Setup hotspot password, unique per device (last bytes of the MAC); shown on the screen.
+String apPassword() {
+  uint64_t mac = ESP.getEfuseMac();
+  char b[16];
+  snprintf(b, sizeof b, "smalltv-%04X", (unsigned)((mac >> 32) & 0xFFFF));
+  return b;
+}
 
 // ---------- Graphite palette (RGB888) ----------
 static constexpr uint32_t C_BG = 0x000000;
@@ -45,7 +53,11 @@ struct Settings {
   int briDay = 80, briNight = 8;  // percent
   int nightFrom = 23, nightTo = 7;
   int secClock = 20, secWeather = 10, secNews = 10, newsPerCycle = 3;
+  String hostname = "smalltv";
+  bool staticIp = false;
+  String ip, mask, gw, dns1, dns2;
 } cfg;
+bool forceAp = false;  // set by the 10 s touch reset: boot straight into the setup hotspot
 Preferences prefs;
 
 void loadSettings() {
@@ -63,7 +75,20 @@ void loadSettings() {
   cfg.secWeather = prefs.getInt("twx", 10);
   cfg.secNews = prefs.getInt("tnews", 10);
   cfg.newsPerCycle = prefs.getInt("nnews", 3);
+  cfg.hostname = prefs.getString("host", "smalltv");
+  cfg.staticIp = prefs.getBool("sip", false);
+  cfg.ip = prefs.getString("ip", "");
+  cfg.mask = prefs.getString("mask", "255.255.255.0");
+  cfg.gw = prefs.getString("gw", "");
+  cfg.dns1 = prefs.getString("dns1", "");
+  cfg.dns2 = prefs.getString("dns2", "");
+  forceAp = prefs.getBool("forceap", false);
   prefs.end();
+  if (forceAp) {
+    prefs.begin("graphite", false);
+    prefs.remove("forceap");
+    prefs.end();
+  }
 }
 
 void saveSettings() {
@@ -81,6 +106,13 @@ void saveSettings() {
   prefs.putInt("twx", cfg.secWeather);
   prefs.putInt("tnews", cfg.secNews);
   prefs.putInt("nnews", cfg.newsPerCycle);
+  prefs.putString("host", cfg.hostname);
+  prefs.putBool("sip", cfg.staticIp);
+  prefs.putString("ip", cfg.ip);
+  prefs.putString("mask", cfg.mask);
+  prefs.putString("gw", cfg.gw);
+  prefs.putString("dns1", cfg.dns1);
+  prefs.putString("dns2", cfg.dns2);
   prefs.end();
 }
 
@@ -486,13 +518,32 @@ void drawNews(const Data& d) {
 
 void drawSetup() {
   use(fH1, C_FG);
-  text("Настройка Wi-Fi", 20, 60);
+  text("Настройка Wi-Fi", 20, 50);
   use(fSmall, C_MUTED);
-  int y = 92;
-  for (auto& l : wrap(String("Подключитесь к сети ") + AP_NAME + " и откройте 192.168.4.1", 200, 4)) {
-    text(l, 20, y);
-    y += 18;
-  }
+  text("Подключитесь к сети", 20, 82);
+  use(fBody, C_FG);
+  text(AP_NAME, 20, 103);
+  use(fSmall, C_MUTED);
+  text("Пароль", 20, 132);
+  use(fBody, C_ACCENT);
+  text(apPassword(), 20, 153);
+  use(fSmall, C_MUTED);
+  text("и откройте в браузере", 20, 184);
+  use(fBody, C_FG);
+  text("192.168.4.1", 20, 205);
+}
+
+// Shown while the pad is held: a 10 s hold resets the network settings.
+uint32_t holdMs();
+void drawHold() {
+  uint32_t held = holdMs();
+  if (held < 3000) return;
+  rect(0, 176, 240, 64, C_BG);
+  use(fSmall, C_FG);
+  int left = held >= 10000 ? 0 : (10999 - held) / 1000;
+  text(left ? "Сброс сети через " + String(left) + " с" : String("Сбрасываю сеть…"), 120, 204, textdatum_t::baseline_center);
+  rect(30, 216, 180, 3, C_TRACK);
+  rect(30, 216, 180 * min<uint32_t>(held, 10000) / 10000, 3, C_ACCENT);
 }
 
 void render() {
@@ -503,16 +554,17 @@ void render() {
   }
   for (oy = 0; oy < 240; oy += stripH) {
     strip.fillScreen(C_BG);
-    if (apMode && wifiStarted && WiFi.status() != WL_CONNECTED) drawSetup();
+    if (apMode && wifiStarted && (forceAp || WiFi.status() != WL_CONNECTED)) drawSetup();
     else if (screen == S_CLOCK) drawClock(snapshot);
     else if (screen == S_WEATHER) drawWeather(snapshot);
     else drawNews(snapshot);
+    drawHold();
     strip.pushSprite(0, oy);
   }
 }
 
 // Stream what is on screen as a 24-bit BMP (top-down), strip by strip.
-void sendScreenshot(WebServer& srv) {
+void sendScreenshot(WebServer& srv, bool setup) {
   Data snapshot;
   {
     std::lock_guard<std::mutex> lock(dataMutex);
@@ -529,7 +581,8 @@ void sendScreenshot(WebServer& srv) {
   std::vector<uint8_t> row(rowBytes);
   for (oy = 0; oy < 240; oy += stripH) {
     strip.fillScreen(C_BG);
-    if (screen == S_CLOCK) drawClock(snapshot);
+    if (setup) drawSetup();
+    else if (screen == S_CLOCK) drawClock(snapshot);
     else if (screen == S_WEATHER) drawWeather(snapshot);
     else drawNews(snapshot);
     for (int y = 0; y < stripH && oy + y < 240; y++) {
@@ -580,7 +633,18 @@ void applyBrightness() {
 // ---------- Touch pad ----------
 uint16_t touchBase = 0;
 uint32_t touchDownAt = 0;
-bool touchDown = false, longFired = false;
+bool touchDown = false, longFired = false, resetFired = false;
+uint32_t holdMs() { return touchDown ? millis() - touchDownAt : 0; }
+
+void networkReset() {
+  cfg.staticIp = false;
+  saveSettings();
+  prefs.begin("graphite", false);
+  prefs.putBool("forceap", true);
+  prefs.end();
+  delay(500);
+  ESP.restart();
+}
 
 void touchInit() {
   uint32_t sum = 0;
@@ -592,7 +656,12 @@ void touchPoll() {
   if (!touchBase) return;
   uint16_t v = touchRead(PIN_TOUCH);
   bool pressed = v < touchBase * 85 / 100;
-  if (pressed && !touchDown) { touchDown = true; longFired = false; touchDownAt = millis(); }
+  if (pressed && !touchDown) { touchDown = true; longFired = false; resetFired = false; touchDownAt = millis(); }
+  if (pressed && touchDown && !resetFired && millis() - touchDownAt > 10000) {
+    resetFired = true;
+    render();
+    networkReset();
+  }
   if (pressed && touchDown && !longFired && millis() - touchDownAt > 800) {
     longFired = true;
     screen = S_CLOCK;
@@ -633,7 +702,11 @@ h1{font-weight:300;font-size:26px}h2{font-weight:500;font-size:15px;color:#ff8a3
 label{display:block;font-size:13px;color:#9a9a9a;margin:12px 0 4px}
 input{width:100%;box-sizing:border-box;background:#141414;color:#f2f2f2;border:1px solid #333;border-radius:8px;padding:9px}
 .row{display:flex;gap:10px}.row>div{flex:1}button{margin-top:18px;background:#ff8a3d;color:#000;border:0;border-radius:8px;padding:10px 18px;font-size:15px}
-.muted{color:#7a7a7a;font-size:13px}a{color:#ff8a3d}</style></head><body>)";
+.muted{color:#7a7a7a;font-size:13px}a{color:#ff8a3d}
+button.sec{background:#222;color:#f2f2f2;margin-top:8px}
+button.net{display:block;width:100%;text-align:left;background:#141414;color:#f2f2f2;margin-top:6px;padding:9px}
+.radios label{display:inline-block;color:#f2f2f2;font-size:14px;margin-right:18px}.radios input{width:auto;margin-right:6px}
+</style></head><body>)";
 
 void field(String& h, const char* label, const char* name, const String& value, const char* type = "text") {
   h += "<label>" + String(label) + "</label><input type=\"" + type + "\" name=\"" + name + "\" value=\"" + esc(value) + "\">";
@@ -673,14 +746,37 @@ void handleRoot() {
   h += "</div><div>";
   numField(h, "до, ч", "nto", cfg.nightTo);
   h += "</div></div><h2>Wi-Fi</h2>";
-  field(h, "Сеть", "ssid", cfg.ssid);
+  h += "<label>Сеть</label><input name=ssid id=ssid list=nets value=\"" + esc(cfg.ssid) + "\"><datalist id=nets></datalist>"
+       "<button type=button class=sec onclick=scan()>Найти сети</button><div id=netlist></div>";
   h += "<label>Пароль (пусто — не менять)</label><input type=password name=pass value=\"\">";
+  h += "<h2>Сеть</h2><p class=muted>Сейчас: IP " + WiFi.localIP().toString() + " · маска " + WiFi.subnetMask().toString() +
+       " · шлюз " + WiFi.gatewayIP().toString() + " · DNS " + WiFi.dnsIP(0).toString() + "</p>";
+  field(h, "Имя в сети (откроется как имя.local)", "host", cfg.hostname);
+  h += String("<div class=radios><label><input type=radio name=ipm value=dhcp onchange=toggleIp()") + (cfg.staticIp ? "" : " checked") +
+       "> Автоматически (DHCP)</label><label><input type=radio name=ipm value=static onchange=toggleIp()" + (cfg.staticIp ? " checked" : "") +
+       "> Статический IP</label></div><div id=st>";
+  field(h, "IP-адрес", "ip", cfg.ip.length() ? cfg.ip : WiFi.localIP().toString());
+  field(h, "Маска", "mask", cfg.mask.length() ? cfg.mask : WiFi.subnetMask().toString());
+  field(h, "Шлюз", "gw", cfg.gw.length() ? cfg.gw : WiFi.gatewayIP().toString());
+  field(h, "DNS 1 (пусто — шлюз)", "dns1", cfg.dns1);
+  field(h, "DNS 2 (пусто — 1.1.1.1)", "dns2", cfg.dns2);
+  h += "<p class=muted>Если со статическим адресом часы пропадут из сети, подержите палец на сенсоре сверху 10 секунд: "
+       "вернётся DHCP и включится сеть настройки.</p></div>";
   h += "<h2>Доступ</h2><label>Пароль на эту страницу, логин admin (пусто — не менять, «-» — убрать)</label>"
        "<input type=password name=adm value=\"\">";
   h += "<button>Сохранить</button></form>";
   h += "<h2>Прошивка</h2><form method=post action=/update enctype=multipart/form-data>"
        "<input type=file name=fw accept=.bin><button>Обновить</button></form>"
-       "<p class=muted><a href=/reboot>Перезагрузить</a></p></body></html>";
+       "<p class=muted><a href=/reboot>Перезагрузить</a></p>"
+       "<script>function toggleIp(){document.getElementById('st').style.display="
+       "document.querySelector('input[name=ipm]:checked').value=='static'?'block':'none'}toggleIp();"
+       "function scan(){const l=document.getElementById('netlist');l.textContent='Ищу сети…';"
+       "fetch('/scan').then(r=>r.json()).then(a=>{const d=document.getElementById('nets');d.innerHTML='';l.innerHTML='';"
+       "a.forEach(n=>{const o=document.createElement('option');o.value=n.s;d.appendChild(o);"
+       "const b=document.createElement('button');b.type='button';b.className='net';"
+       "b.textContent=n.s+'  '+n.r+' dBm'+(n.l?'':'  (открытая)');b.onclick=()=>{document.getElementById('ssid').value=n.s};"
+       "l.appendChild(b)});if(!a.length)l.textContent='Сети не найдены'}).catch(()=>l.textContent='Не удалось найти сети')}"
+       "</script></body></html>";
   web.send(200, "text/html; charset=utf-8", h);
 }
 
@@ -689,7 +785,27 @@ void handleSave() {
   auto num = [](const char* n, int def, int lo, int hi) {
     return web.hasArg(n) && web.arg(n).length() ? constrain(web.arg(n).toInt(), lo, hi) : def;
   };
-  String oldSsid = cfg.ssid, oldPass = cfg.pass;
+  auto netSig = [] {
+    return cfg.ssid + "|" + cfg.pass + "|" + cfg.hostname + "|" + String(cfg.staticIp) + "|" + cfg.ip + "|" + cfg.mask + "|" +
+           cfg.gw + "|" + cfg.dns1 + "|" + cfg.dns2;
+  };
+  // Validate the static IP settings before changing anything.
+  bool wantStatic = web.arg("ipm") == "static";
+  if (wantStatic) {
+    IPAddress a, m, g, d;
+    String bad;
+    if (!a.fromString(web.arg("ip"))) bad = "IP-адрес";
+    else if (!m.fromString(web.arg("mask"))) bad = "маска";
+    else if (!g.fromString(web.arg("gw"))) bad = "шлюз";
+    else if (web.arg("dns1").length() && !d.fromString(web.arg("dns1"))) bad = "DNS 1";
+    else if (web.arg("dns2").length() && !d.fromString(web.arg("dns2"))) bad = "DNS 2";
+    if (bad.length()) {
+      web.send(400, "text/html; charset=utf-8", String(FPSTR(PAGE_HEAD)) + "<h1>Ошибка</h1><p>Неверно указано поле: " + bad +
+                                                    ". Ничего не сохранено.</p><p><a href=/>Назад</a></p>");
+      return;
+    }
+  }
+  String oldNet = netSig();
   {
     std::lock_guard<std::mutex> lock(dataMutex);
     cfg.server = web.arg("srv");
@@ -704,16 +820,42 @@ void handleSave() {
   cfg.briNight = num("bnight", cfg.briNight, 0, 100);
   cfg.nightFrom = num("nfrom", cfg.nightFrom, 0, 23);
   cfg.nightTo = num("nto", cfg.nightTo, 0, 23);
-  if (web.arg("ssid").length()) cfg.ssid = web.arg("ssid");
+  if (web.arg("ssid").length()) {
+    if (web.arg("ssid") != cfg.ssid && !web.arg("pass").length()) cfg.pass = "";  // new network, maybe open
+    cfg.ssid = web.arg("ssid");
+  }
   if (web.arg("pass").length()) cfg.pass = web.arg("pass");
+  if (web.hasArg("ipm")) {
+    cfg.staticIp = wantStatic;
+    if (wantStatic) {
+      cfg.ip = web.arg("ip"); cfg.mask = web.arg("mask"); cfg.gw = web.arg("gw");
+      cfg.dns1 = web.arg("dns1"); cfg.dns2 = web.arg("dns2");
+    }
+  }
+  if (web.arg("host").length()) {
+    String hn;
+    for (char c : web.arg("host")) {
+      c = tolower(c);
+      if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') hn += c;
+    }
+    if (hn.length()) cfg.hostname = hn.substring(0, 32);
+  }
   if (web.arg("adm") == "-") cfg.adminPass = "";
   else if (web.arg("adm").length()) cfg.adminPass = web.arg("adm");
   saveSettings();
   fetchNow = true;
-  bool wifiChanged = cfg.ssid != oldSsid || cfg.pass != oldPass;
+  if (netSig() != oldNet || forceAp) {
+    String where = cfg.staticIp ? "http://" + cfg.ip + "/" : "http://" + cfg.hostname + ".local/";
+    web.send(200, "text/html; charset=utf-8",
+             String(FPSTR(PAGE_HEAD)) + "<h1>Сохранено</h1><p>Часы перезагружаются и подключаются к сети «" + esc(cfg.ssid) +
+                 "».</p><p>Через минуту откройте <a href=\"" + where + "\">" + where + "</a>" +
+                 (cfg.staticIp ? "" : " или адрес, который выдаст роутер") +
+                 ".</p><p class=muted>Если подключиться не получится, часы снова создадут сеть " + AP_NAME + ".</p>");
+    delay(800);
+    ESP.restart();
+  }
   web.sendHeader("Location", "/");
   web.send(303);
-  if (wifiChanged) { delay(300); ESP.restart(); }
 }
 
 void handleUpdateDone() {
@@ -751,10 +893,38 @@ void webInit() {
     delay(300);
     ESP.restart();
   });
+  web.on("/scan", HTTP_GET, [] {
+    if (!authed()) return;
+    int n = WiFi.scanNetworks();
+    struct Net { String ssid; int rssi; bool locked; };
+    std::vector<Net> nets;
+    for (int i = 0; i < n; i++) {
+      String ss = WiFi.SSID(i);
+      if (!ss.length()) continue;
+      bool dup = false;
+      for (auto& x : nets)
+        if (x.ssid == ss) { dup = true; x.rssi = max(x.rssi, (int)WiFi.RSSI(i)); }
+      if (!dup) nets.push_back({ss, (int)WiFi.RSSI(i), WiFi.encryptionType(i) != WIFI_AUTH_OPEN});
+    }
+    WiFi.scanDelete();
+    std::sort(nets.begin(), nets.end(), [](const Net& a, const Net& b) { return a.rssi > b.rssi; });
+    JsonDocument doc;
+    JsonArray arr = doc.to<JsonArray>();
+    for (auto& x : nets) {
+      JsonObject o = arr.add<JsonObject>();
+      o["s"] = x.ssid;
+      o["r"] = x.rssi;
+      o["l"] = x.locked;
+    }
+    String out;
+    serializeJson(doc, out);
+    web.send(200, "application/json", out);
+  });
   web.on("/screen.bmp", HTTP_GET, [] {
     if (safeMode) { web.send(503, "text/plain", "safe mode"); return; }
-    if (web.hasArg("s")) { screen = (Screen)constrain(web.arg("s").toInt(), 0, 2); screenSince = millis(); }
-    sendScreenshot(web);
+    bool setup = web.arg("s") == "3";
+    if (web.hasArg("s") && !setup) { screen = (Screen)constrain(web.arg("s").toInt(), 0, 2); screenSince = millis(); }
+    sendScreenshot(web, setup);
   });
   web.on("/api/state", HTTP_GET, [] {
     JsonDocument doc;
@@ -767,6 +937,10 @@ void webInit() {
     doc["otaPending"] = otaPending;
     doc["otaValidated"] = otaValidated;
     doc["uptime"] = millis() / 1000;
+    doc["touch"] = touchRead(PIN_TOUCH);
+    doc["touchBase"] = touchBase;
+    doc["ip"] = WiFi.localIP().toString();
+    doc["host"] = cfg.hostname;
     {
       std::lock_guard<std::mutex> lock(dataMutex);
       doc["error"] = data.error;
@@ -788,29 +962,53 @@ void webInit() {
 // ---------- Wi-Fi ----------
 void feedWdt() { esp_task_wdt_reset(); }
 
+void applyStaticIp() {
+  IPAddress ip, gw, mask, d1, d2;
+  if (!cfg.staticIp || !ip.fromString(cfg.ip) || !gw.fromString(cfg.gw) || !mask.fromString(cfg.mask)) return;
+  if (!d1.fromString(cfg.dns1)) d1 = gw;
+  if (!d2.fromString(cfg.dns2)) d2 = IPAddress(1, 1, 1, 1);
+  WiFi.config(ip, gw, mask, d1, d2);
+}
+
+uint32_t apSince = 0;
+void startAp() {
+  apMode = true;
+  apSince = millis();
+  WiFi.mode(WIFI_AP_STA);  // the STA half is needed for scanning networks
+  WiFi.softAP(AP_NAME, apPassword().c_str());
+  dns.start(53, "*", WiFi.softAPIP());
+}
+
 void wifiInit() {
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(HOSTNAME);
-  WiFi.setAutoReconnect(true);
+  WiFi.persistent(false);
+  WiFi.setHostname(cfg.hostname.c_str());
   wifiStarted = true;
-  if (cfg.ssid.length()) {
-    WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
-    uint32_t start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) { delay(200); feedWdt(); }
+  if (forceAp) {
+    WiFi.setAutoReconnect(false);
+    startAp();
+  } else {
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    applyStaticIp();
+    if (cfg.ssid.length()) {
+      WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+      uint32_t start = millis();
+      while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) { delay(200); feedWdt(); }
+    }
+    if (WiFi.status() != WL_CONNECTED) startAp();
   }
-  if (WiFi.status() != WL_CONNECTED) {
-    apMode = true;
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.softAP(AP_NAME);
-    dns.start(53, "*", WiFi.softAPIP());
-  }
-  MDNS.begin(HOSTNAME);
+  MDNS.begin(cfg.hostname.c_str());
   MDNS.addService("http", "tcp", 80);
 }
 
 // Keep trying the saved network; drop the setup hotspot once we are connected.
 void wifiService() {
   static uint32_t lastTry = 0;
+  if (forceAp) {
+    // After a touch reset the hotspot stays up for 10 minutes, then the clock boots normally.
+    if (millis() - apSince > 10UL * 60 * 1000) ESP.restart();
+    return;
+  }
   bool up = WiFi.status() == WL_CONNECTED;
   if (up && apMode && millis() - lastTry > 5000) {
     dns.stop();
@@ -818,7 +1016,8 @@ void wifiService() {
     WiFi.mode(WIFI_STA);
     apMode = false;
   }
-  if (!up && cfg.ssid.length() && millis() - lastTry > 60000) {
+  // Retrying makes the radio hop channels, so do not do it while someone is on the hotspot.
+  if (!up && cfg.ssid.length() && millis() - lastTry > 60000 && (!apMode || WiFi.softAPgetStationNum() == 0)) {
     lastTry = millis();
     WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
   }
