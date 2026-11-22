@@ -584,7 +584,7 @@ void weatherAnim(const String& name, int cx, int cy, uint32_t ms) {
 }
 
 // ---------- Screens ----------
-enum Screen { S_CLOCK = 0, S_WEATHER = 1, S_NEWS = 2, S_BRIEF = 4, S_ALERT = 5, S_RATES = 6 };
+enum Screen { S_CLOCK = 0, S_WEATHER = 1, S_NEWS = 2, S_BRIEF = 4, S_ALERT = 5, S_RATES = 6, S_INFO = 7 };
 Screen screen = S_CLOCK;
 uint32_t screenSince = 0, screenGen = 0;  // screenGen changes on every screen switch
 void goScreen(Screen s) { screen = s; screenSince = millis(); screenGen++; }
@@ -1023,6 +1023,37 @@ void drawHold() {
   rect(30, 216, 180 * min<uint32_t>(held, 10000) / 10000, 3, C_ACCENT);
 }
 
+// Where to find the clock: shown for a while after boot and on a long touch.
+void drawInfo() {
+  use(fBody, C_MUTED);
+  text("ПОДКЛЮЧЕНИЕ", 20, 28);
+  rect(20, 38, 28, 3, C_ACCENT);
+  bool up = WiFi.status() == WL_CONNECTED;
+  if (!up) {
+    use(fH1, C_FG);
+    text("Нет Wi-Fi", 20, 80);
+    use(fBody, C_MUTED);
+    text("Сеть " + (cfg.ssid.length() ? cfg.ssid : String("не задана")), 20, 108);
+    text("Часы переподключаются", 20, 150);
+    text("сами. Точка настройки", 20, 178);
+    text("включается, если сети", 20, 198);
+    text("нет при загрузке.", 20, 218);
+    return;
+  }
+  use(fBody, C_MUTED);
+  text("Откройте в браузере", 20, 72);
+  use(fH1, C_ACCENT);
+  text(WiFi.localIP().toString(), 20, 100);
+  use(fBody, C_FG);
+  text("или " + cfg.hostname + ".local", 20, 124);
+  use(fBody, C_MUTED);
+  text("Wi-Fi", 20, 162);
+  use(fBody, C_FG);
+  text(WiFi.SSID(), 20, 183);
+  use(fBody, C_MUTED);
+  text(String(WiFi.RSSI()) + " dBm · прошивка " FW_VERSION, 20, 212);
+}
+
 bool showSetup() { return apMode && wifiStarted && (forceAp || WiFi.status() != WL_CONNECTED); }
 
 // ---------- Animated weather background ----------
@@ -1148,6 +1179,7 @@ void drawScreen(bool setup) {
   else if (screen == S_BRIEF) drawBrief(view);
   else if (screen == S_ALERT) drawAlert(view);
   else if (screen == S_RATES) drawRates(view);
+  else if (screen == S_INFO) drawInfo();
   else drawNews(view);
   drawHold();
 }
@@ -1250,6 +1282,7 @@ void nextScreen() {
       if (hasNews && cfg.newsPerCycle > 0) { screen = S_NEWS; newsShownThisCycle = 1; } else screen = afterNews;
       break;
     case S_RATES:
+    case S_INFO:
       screen = S_CLOCK;
       break;
     default:
@@ -1261,6 +1294,10 @@ void nextScreen() {
 }
 
 void rotate() {
+  if (screen == S_INFO) {  // also at night: it was asked for
+    if (millis() - screenSince >= 15000) goScreen(S_CLOCK);
+    return;
+  }
   if (nightMode()) {
     if (screen != S_CLOCK) goScreen(S_CLOCK);
     return;
@@ -1329,7 +1366,7 @@ void touchPoll() {
   }
   if (pressed && touchDown && !longFired && millis() - touchDownAt > 800) {
     longFired = true;
-    goScreen(S_CLOCK);
+    goScreen(S_INFO);
     fetchNow = true;
   }
   if (!pressed && touchDown) {
@@ -1699,7 +1736,7 @@ void webInit() {
     // icon: force a weather icon; demo=1: add sample rain, holiday, warning and brief.
     int s = web.arg("s").toInt();
     bool setup = web.arg("s") == "3";
-    if (web.hasArg("s") && !setup && (s <= 2 || s == 4 || s == 5 || s == 6)) goScreen((Screen)s);
+    if (web.hasArg("s") && !setup && (s <= 2 || (s >= 4 && s <= 7))) goScreen((Screen)s);
     animPhase = web.hasArg("t") ? web.arg("t").toInt() : -1;
     iconForce = web.arg("icon");
     sceneForce = web.arg("bg");
@@ -1875,6 +1912,7 @@ void setup() {
     xTaskCreatePinnedToCore(fetchTask, "fetch", 20480, nullptr, 1, nullptr, 0);
   }
   screenSince = bootAt = millis();
+  if (WiFi.status() == WL_CONNECTED && !safeMode) goScreen(S_INFO);  // show the address once after boot
 }
 
 void loop() {
