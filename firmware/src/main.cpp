@@ -50,6 +50,9 @@ struct Settings {
   String server;  // full URL of /api/v1/screen
   String token;
   String adminPass;  // protects settings and /update when set
+  // AEMET OpenData: API key, municipality, observation station, warning area and zone.
+  String aemetKey, aemetMun = "33024", aemetStation = "1208H", alertArea = "63", alertZone = "633302";
+  String city = "Gijón";
   int briDay = 80, briNight = 8;  // percent
   int nightFrom = 23, nightTo = 7;
   bool nightClock = false;  // at night show only a dim clock
@@ -69,6 +72,12 @@ void loadSettings() {
   cfg.server = prefs.getString("srv", "");
   cfg.token = prefs.getString("tok", "");
   cfg.adminPass = prefs.getString("adm", "");
+  cfg.aemetKey = prefs.getString("akey", "");
+  cfg.aemetMun = prefs.getString("amun", "33024");
+  cfg.aemetStation = prefs.getString("asta", "1208H");
+  cfg.alertArea = prefs.getString("aarea", "63");
+  cfg.alertZone = prefs.getString("azone", "633302");
+  cfg.city = prefs.getString("city", "Gijón");
   cfg.briDay = prefs.getInt("bday", 80);
   cfg.briNight = prefs.getInt("bnight", 8);
   cfg.nightFrom = prefs.getInt("nfrom", 23);
@@ -104,6 +113,12 @@ void saveSettings() {
   prefs.putString("srv", cfg.server);
   prefs.putString("tok", cfg.token);
   prefs.putString("adm", cfg.adminPass);
+  prefs.putString("akey", cfg.aemetKey);
+  prefs.putString("amun", cfg.aemetMun);
+  prefs.putString("asta", cfg.aemetStation);
+  prefs.putString("aarea", cfg.alertArea);
+  prefs.putString("azone", cfg.alertZone);
+  prefs.putString("city", cfg.city);
   prefs.putInt("bday", cfg.briDay);
   prefs.putInt("bnight", cfg.briNight);
   prefs.putInt("nfrom", cfg.nightFrom);
@@ -179,7 +194,8 @@ struct Alert { int lvl = 1; String ph, txt; time_t from = 0, to = 0; };
 struct Holiday { String d, n; };
 struct Data {
   bool hasWeather = false;
-  String city, icon, desc, sunrise, sunset;
+  String city, icon, desc, sunrise, sunset;  // icon/desc: right now
+  String todayIcon = "cloud", todayDesc;      // forecast for the whole day
   int t = 0, min = 0, max = 0, hum = -1, wind = -1, pop = -1;
   String rainText, rainKind;  // "Дождь с ~15:00", rain|snow|storm; empty = no rain in 12 h
   bool rainNow = false;
@@ -202,106 +218,169 @@ void setError(const String& e) {
   data.error = e;
 }
 
+// Optional backend (VPS): Claude-picked world news and the morning brief. Weather, warnings and
+// holidays come from the clock's own sources below.
 bool parsePayload(const String& body, Data& out) {
   JsonDocument doc;
   if (deserializeJson(doc, body)) return false;
-  JsonObject w = doc["w"];
-  if (!w.isNull()) {
-    out.hasWeather = true;
-    out.city = w["city"] | "";
-    out.icon = w["icon"] | "cloud";
-    out.desc = w["desc"] | "";
-    out.t = w["t"] | 0;
-    out.min = w["min"] | 0;
-    out.max = w["max"] | 0;
-    out.hum = w["hum"] | -1;
-    out.wind = w["wind"] | -1;
-    out.pop = w["pop"] | -1;
-    out.sunrise = w["sunrise"] | "";
-    out.sunset = w["sunset"] | "";
-    JsonObject r = w["rain"];
-    if (!r.isNull()) {
-      out.rainText = r["text"] | "";
-      out.rainKind = r["kind"] | "rain";
-      out.rainNow = r["now"] | false;
-    }
-    for (JsonObject d : w["days"].as<JsonArray>()) {
-      Day day;
-      day.d = d["d"] | "";
-      day.icon = d["icon"] | "cloud";
-      day.max = d["max"] | 0;
-      day.min = d["min"] | 0;
-      out.days.push_back(day);
-    }
-  }
   for (JsonObject n : doc["news"].as<JsonArray>()) {
     News item;
     item.title = n["t"] | "";
-    item.summary = n["s"] | "";
     item.src = n["src"] | "";
     item.ts = n["ts"] | 0;
     if (item.title.length()) out.news.push_back(item);
   }
-  for (JsonObject a : doc["al"].as<JsonArray>()) {
-    Alert al;
-    al.lvl = constrain((int)(a["lvl"] | 1), 1, 3);
-    al.ph = a["ph"] | "";
-    al.txt = a["txt"] | "";
-    al.from = a["from"] | 0;
-    al.to = a["to"] | 0;
-    out.alerts.push_back(al);
-  }
-  for (JsonObject h : doc["hol"].as<JsonArray>()) out.hol.push_back({h["d"] | "", h["n"] | ""});
   JsonObject b = doc["brief"];
   if (!b.isNull()) {
     out.briefDay = b["d"] | "";
     out.briefText = b["t"] | "";
   }
-  out.fetchedAt = time(nullptr);
   return true;
 }
 
+struct AemetCfg { String key, mun, station, area, zone; } ac;  // fetch task's copy of the settings
+#include "sources.inc"
+
+volatile bool fetchSrvNow = false;
+String errWx, errAl, errNews, errSrv;
+uint32_t srvNewsAt = 0;  // millis of the last good news from the backend
+
+void publishErrors() {
+  String e;
+  for (auto* x : {&errWx, &errAl, &errNews, &errSrv})
+    if (x->length()) e += (e.length() ? " · " : "") + *x;
+  std::lock_guard<std::mutex> lock(dataMutex);
+  data.error = e;
+}
+
+bool due(uint32_t at) { return (int32_t)(millis() - at) >= 0; }
+
 void fetchTask(void*) {
-  uint32_t nextAt = 0;
+  uint32_t nextWx = 0, nextAl = 0, nextNews = 0, nextSrv = 0;
+  String holDay;
   for (;;) {
-    String server, token;
+    vTaskDelay(pdMS_TO_TICKS(500));
+    tm t;
+    if (WiFi.status() != WL_CONNECTED || !getLocalTime(&t, 0) || t.tm_year < 120) continue;
+    if (fetchNow) { fetchNow = false; nextWx = nextAl = nextNews = nextSrv = millis(); }
+    if (fetchSrvNow) { fetchSrvNow = false; nextSrv = millis(); }
+    String server, token, city;
     {
       std::lock_guard<std::mutex> lock(dataMutex);
       server = cfg.server;
       token = cfg.token;
+      city = cfg.city;
+      ac = {cfg.aemetKey, cfg.aemetMun, cfg.aemetStation, cfg.alertArea, cfg.alertZone};
     }
-    if ((fetchNow || millis() >= nextAt) && WiFi.status() == WL_CONNECTED && server.length()) {
-      fetchNow = false;
+    char td[11];
+    strftime(td, sizeof td, "%Y-%m-%d", &t);
+    String today = td;
+
+    if (today != holDay) {  // holidays are computed, once a day
+      auto h = upcomingHolidays(today, 3);
+      std::lock_guard<std::mutex> lock(dataMutex);
+      data.hol = h;
+      holDay = today;
+    }
+
+    if (!ac.key.length()) {
+      errWx = "нет ключа AEMET";
+      errAl = "";
+    } else if (due(nextWx)) {
+      Weather w;
+      String e;
+      bool ok = fetchDaily(w, today, t.tm_hour, e);
+      if (ok) {
+        vTaskDelay(pdMS_TO_TICKS(1500));
+        String e2;
+        fetchHourly(w, today, t.tm_hour, e2);
+        vTaskDelay(pdMS_TO_TICKS(1500));
+        fetchObservation(w, e2);
+        std::lock_guard<std::mutex> lock(dataMutex);
+        data.hasWeather = true;
+        data.city = city;
+        data.t = w.ok ? w.t : w.max;
+        data.hum = w.hum;
+        data.icon = w.desc.length() ? w.icon : w.todayIcon;
+        data.desc = w.desc.length() ? w.desc : w.todayDesc;
+        data.todayIcon = w.todayIcon;
+        data.todayDesc = w.todayDesc;
+        data.min = w.min;
+        data.max = w.max;
+        data.pop = w.pop;
+        data.rainText = w.rainText;
+        data.rainKind = w.rainKind;
+        data.rainNow = w.rainNow;
+        data.days = w.days;
+        data.fetchedAt = time(nullptr);
+      }
+      errWx = ok ? "" : e;
+      nextWx = millis() + (ok ? 15UL : 3UL) * 60 * 1000;
+      publishErrors();
+      continue;
+    } else if (due(nextAl)) {
+      std::vector<Alert> al;
+      String e;
+      bool ok = fetchAlerts(al, e);
+      if (ok) {
+        std::lock_guard<std::mutex> lock(dataMutex);
+        data.alerts = al;
+      }
+      errAl = ok ? "" : e;
+      nextAl = millis() + (ok ? 15UL : 3UL) * 60 * 1000;
+      publishErrors();
+      continue;
+    }
+
+    if (server.length() && due(nextSrv)) {
       bool ok = false;
       HTTPClient http;
       WiFiClientSecure tls;
       WiFiClient plain;
       tls.setInsecure();
-      bool https = server.startsWith("https://");
       http.setTimeout(15000);
       http.setConnectTimeout(10000);
-      if (https ? http.begin(tls, server) : http.begin(plain, server)) {
+      if (server.startsWith("https://") ? http.begin(tls, server) : http.begin(plain, server)) {
         http.addHeader("X-Device-Token", token);
         int code = http.GET();
-        if (code == 200) {
-          Data fresh;
-          if (parsePayload(http.getString(), fresh)) {
-            std::lock_guard<std::mutex> lock(dataMutex);
-            std::swap(data, fresh);
-            ok = true;
-          } else {
-            setError("bad JSON");
-          }
-        } else {
-          setError(code < 0 ? HTTPClient::errorToString(code) : "HTTP " + String(code));
+        Data fresh;
+        if (code == 200 && parsePayload(http.getString(), fresh)) {
+          ok = true;
+          std::lock_guard<std::mutex> lock(dataMutex);
+          if (!fresh.news.empty()) { data.news = fresh.news; srvNewsAt = millis(); }
+          data.briefDay = fresh.briefDay;
+          data.briefText = fresh.briefText;
         }
+        errSrv = ok ? "" : httpErr("VPS", code);
         http.end();
       } else {
-        setError("bad server URL");
+        errSrv = "VPS: bad URL";
       }
-      nextAt = millis() + (ok ? 10UL * 60 * 1000 : 60UL * 1000);
+      nextSrv = millis() + (ok ? 10UL : 1UL) * 60 * 1000;
+      publishErrors();
+      continue;
     }
-    vTaskDelay(pdMS_TO_TICKS(500));
+    if (!server.length()) errSrv = "";
+
+    // Russian-language RSS when there is no backend or it has not delivered news for 40 minutes.
+    bool srvFresh = server.length() && srvNewsAt && millis() - srvNewsAt < 40UL * 60 * 1000;
+    if (due(nextNews)) {
+      if (srvFresh) {
+        errNews = "";
+        nextNews = millis() + 5UL * 60 * 1000;
+        continue;
+      }
+      std::vector<News> n;
+      String e;
+      bool ok = fetchNews(n, 10, e);
+      if (ok) {
+        std::lock_guard<std::mutex> lock(dataMutex);
+        data.news = n;
+      }
+      errNews = ok ? "" : e;
+      nextNews = millis() + (ok ? 30UL : 5UL) * 60 * 1000;
+      publishErrors();
+    }
   }
 }
 
@@ -314,7 +393,7 @@ int stripH = 80;
 int ox = 0, oy = 0;  // screen position of the canvas' top-left corner
 
 // Animated icon area on the weather screen.
-static const int AX = 136, AY = 34, AW = 100, AH = 84;
+static const int AX = 10, AY = 38, AW = 100, AH = 84;
 bool animOk = false;
 
 struct Font {
@@ -322,7 +401,7 @@ struct Font {
   lgfx::VLWfont vlw;
   void load(const uint8_t* p) { src.set(p); vlw.loadFont(&src); }
 };
-Font fClock, fTemp, fH1, fBody, fSmall, fSmallM, iBig, iMid, iSmall;
+Font fClock, fTemp, fMid, fH1, fBody, fSmall, fSmallM, iBig, iMid, iSmall;
 
 void use(Font& f, uint32_t color) {
   cv->setFont(&f.vlw);
@@ -534,6 +613,7 @@ bool isNight() {
 }
 bool nightAwake() { return nightWakeUntil && (int32_t)(nightWakeUntil - millis()) > 0; }
 bool nightFace = false;  // /screen.bmp?night=1 test hook
+bool localBriefForce = false;  // /screen.bmp?s=4&local=1 test hook
 bool nightMode() { return nightFace || (cfg.nightClock && isNight() && !nightAwake()); }
 uint32_t animMs() { return animPhase >= 0 ? (uint32_t)animPhase : millis(); }
 
@@ -571,10 +651,13 @@ int topLevel(const Data& d) {
   return lvl;
 }
 
-bool briefToday(const Data& d) {
+// Claude's brief from the backend for today, if there is one.
+bool claudeBrief(const Data& d) {
   tm t;
   return d.briefText.length() && timeValid(t) && d.briefDay == isoDay(time(nullptr));
 }
+// Something to show on the morning screen: Claude's brief or one built from local data.
+bool briefToday(const Data& d) { return claudeBrief(d) || d.hasWeather; }
 bool briefWindow() {
   tm t;
   return timeValid(t) && t.tm_hour >= cfg.briefFrom && t.tm_hour < cfg.briefTo;
@@ -601,57 +684,62 @@ void drawClock(const Data& d) {
   tm t;
   bool ok = timeValid(t);
   use(fSmall, C_MUTED);
-  spaced(ok ? DOW_UP[t.tm_wday] : "", 120, 36, 2);
+  spaced(ok ? DOW_UP[t.tm_wday] : "", 120, 24, 2);
 
   use(fClock, C_FG);
   char hm[6];
   if (ok) snprintf(hm, sizeof hm, "%02d:%02d", t.tm_hour, t.tm_min); else strcpy(hm, "--:--");
-  text(hm, 120, 130, textdatum_t::baseline_center);
+  text(hm, 120, 106, textdatum_t::baseline_center);
 
   use(fBody, C_FG);
-  if (ok) text(String(t.tm_mday) + " " + MONTHS[t.tm_mon], 120, 162, textdatum_t::baseline_center);
+  if (ok) text(String(t.tm_mday) + " " + MONTHS[t.tm_mon], 120, 134, textdatum_t::baseline_center);
 
+  // One info line: holiday, else rain.
   String hol = holidayLine(d);
-  if (hol.length()) {
-    use(fSmall, C_ACCENT);
-    auto l = wrap(hol, 186, 1);
+  String info = hol.length() ? hol : d.rainText;
+  if (info.length()) {
+    uint32_t col = hol.length() ? C_ACCENT : C_FG;
+    use(fSmall, col);
+    auto l = wrap(info, 186, 1);
     String s = l.empty() ? "" : l[0];
     int x = 120 - (width(s) + 20) / 2;
-    use(iSmall, C_ACCENT);
-    text(ICON_CONFETTI, x, 182);
-    use(fSmall, C_ACCENT);
-    text(s, x + 20, 182);
+    use(iSmall, hol.length() ? C_ACCENT : C_RAIN);
+    text(hol.length() ? ICON_CONFETTI : ICON_UMBRELLA, x, 157);
+    use(fSmall, col);
+    text(s, x + 20, 157);
   }
 
+  rect(30, 168, 180, 2, C_TRACK);
+  if (ok) rect(30, 168, 180 * t.tm_sec / 59, 2, C_ACCENT);
+
+  // Bottom: temperature now (left) and humidity (right).
+  use(fSmall, C_MUTED);
+  text(d.city.length() ? d.city : cfg.city, 20, 190);
+  text("влажность", 220, 190, textdatum_t::baseline_right);
   if (d.hasWeather) {
-    int y = hol.length() ? 201 : 198;
-    use(fSmall, C_MUTED);
-    String w = temp(d.t) + "  " + (d.rainText.length() ? d.rainText : d.city);
-    int iw = 20, tw = width(w);
-    int x = 120 - (iw + tw) / 2;
-    if (d.rainText.length()) {
-      use(iSmall, C_RAIN);
-      text(ICON_UMBRELLA, x, y);
-    } else {
-      String ic = d.icon == "partly" ? "sun" : d.icon == "partly_n" ? "moon" : d.icon;
-      use(iSmall, d.icon == "sun" || d.icon == "partly" ? C_ACCENT : C_MUTED);
-      text(iconGlyph(ic), x, y);
+    String ic = d.icon == "partly_n" ? "moon" : d.icon;
+    weatherIcon(d.icon, 33, 211, iMid, iSmall, 24);
+    use(fMid, C_FG);
+    text(temp(d.t), 52, 226);
+    if (d.hum >= 0) {
+      use(fMid, C_FG);
+      String h = String(d.hum) + "%";
+      text(h, 220, 226, textdatum_t::baseline_right);
+      glyph(iMid, ICON_DROPLET, 220 - width(h) - 16, 211, C_RAIN);
     }
-    use(fSmall, d.rainText.length() ? C_FG : C_MUTED);
-    text(w, x + iw, y);
+  } else {
+    use(fMid, C_MUTED);
+    text("—", 20, 226);
   }
-
-  rect(30, 214, 180, 3, C_TRACK);
-  if (ok) rect(30, 214, 180 * t.tm_sec / 59, 3, C_ACCENT);
 
   int lvl = topLevel(d);
   if (lvl) {
     use(iSmall, LEVEL_COLOR[lvl]);
-    text(ICON_ALERT, 18, 30);
+    text(ICON_ALERT, 18, 24);
   }
   if (wifiStarted && WiFi.status() != WL_CONNECTED) {
     use(iSmall, C_ACCENT);
-    text(ICON_WIFI_OFF, 222, 30, textdatum_t::baseline_right);
+    text(ICON_WIFI_OFF, 222, 24, textdatum_t::baseline_right);
   }
 }
 
@@ -672,52 +760,66 @@ String upper(const String& in) {
   return out;
 }
 
+// Forecast: today (animated icon, max / min, description, rain) and the next four days.
 void drawWeather(const Data& d) {
   use(fSmall, C_MUTED);
-  String head = upper(d.city.length() ? d.city : String("Погода"));
-  text(head + " · AEMET", 20, 30);
+  String head = "ПРОГНОЗ · " + upper(d.city.length() ? d.city : cfg.city);
+  text(head, 20, 28);
   int lvl = topLevel(d);
   if (lvl) {
     use(iSmall, LEVEL_COLOR[lvl]);
-    text(ICON_ALERT, 222, 30, textdatum_t::baseline_right);
+    text(ICON_ALERT, 222, 28, textdatum_t::baseline_right);
   }
   if (!d.hasWeather) {
     use(fBody, C_FG);
     text("Нет данных о погоде", 20, 110);
     use(fSmall, C_MUTED);
-    text(d.error.length() ? d.error : "Жду ответа сервера", 20, 134);
+    auto l = wrap(d.error.length() ? d.error : String("Жду ответа AEMET"), 200, 3);
+    int y = 134;
+    for (auto& x : l) { text(x, 20, y); y += 18; }
     return;
   }
-  use(fTemp, C_FG);
-  text(temp(d.t), 16, 108);
-  weatherAnim(iconForce.length() ? iconForce : d.icon, 182, 78, animMs());
+  weatherAnim(iconForce.length() ? iconForce : d.todayIcon, 60, 80, animMs());
 
-  bool rain = d.rainText.length();
-  use(fBody, C_FG);
-  auto desc = wrap(d.desc, 200, 1);
-  if (!desc.empty()) text(desc[0], 20, rain ? 134 : 136);
-  int y = 158;
-  if (rain) {
-    use(iSmall, C_RAIN);
-    text(ICON_UMBRELLA, 20, 154);
-    use(fSmall, C_FG);
-    text(d.rainText, 40, 154);
-    y = 172;
-  }
   use(fSmall, C_MUTED);
-  String det = "мин " + temp(d.min) + " · макс " + temp(d.max);
-  if (d.wind >= 0) det += " · " + String(d.wind) + " км/ч";
-  text(det, 20, y);
+  text("Сегодня", 124, 60);
+  use(fMid, C_FG);
+  String mx = temp(d.max);
+  text(mx, 122, 100);
+  int x = 122 + width(mx) + 4;
+  use(fBody, C_MUTED);
+  text("/ " + temp(d.min), x, 100);
 
-  int sh = rain ? 4 : 0;
+  use(fBody, C_FG);
+  auto desc = wrap(d.todayDesc, 200, 1);
+  if (!desc.empty()) text(desc[0], 20, 144);
+  if (d.rainText.length()) {
+    use(iSmall, C_RAIN);
+    text(ICON_UMBRELLA, 20, 164);
+    use(fSmall, C_FG);
+    text(d.rainText, 40, 164);
+  } else if (d.pop >= 0) {
+    use(iSmall, C_MUTED);
+    text(ICON_DROPLET, 20, 164);
+    use(fSmall, C_MUTED);
+    text("Вероятность осадков " + String(d.pop) + "%", 40, 164);
+  }
+
   int n = min<int>(4, d.days.size());
   for (int i = 0; i < n; i++) {
     int cx = 20 + 200 * (2 * i + 1) / 8;
     use(fSmall, C_MUTED);
-    text(d.days[i].d, cx, 188 + sh, textdatum_t::baseline_center);
-    weatherIcon(d.days[i].icon, cx, 206 + sh, iMid, iSmall, 24);
+    text(d.days[i].d, cx, 190, textdatum_t::baseline_center);
+    weatherIcon(d.days[i].icon, cx, 207, iMid, iSmall, 24);
     use(fSmall, C_FG);
-    text(temp(d.days[i].max), cx, 232 + sh, textdatum_t::baseline_center);
+    String a = temp(d.days[i].max);
+    use(fSmall, C_MUTED);
+    String b = "/" + temp(d.days[i].min);
+    int wa = width(a), wb = width(b);
+    use(fSmall, C_FG);
+    text(a, cx - (wa + wb) / 2, 233);
+    use(fSmall, C_MUTED);
+    text(b, cx - (wa + wb) / 2 + wa, 233);
   }
 }
 
@@ -756,6 +858,32 @@ void drawNews(const Data& d) {
   text(foot, 20, 230);
 }
 
+String lowerFirst(String s) {
+  if (s.length() >= 2) {
+    uint8_t a = s[0], b = s[1];
+    if (a == 0xD0 && b >= 0x90 && b <= 0x9F) s.setCharAt(1, b + 0x20);
+    else if (a == 0xD0 && b >= 0xA0 && b <= 0xAF) { s.setCharAt(0, 0xD1); s.setCharAt(1, b - 0x20); }
+  }
+  if (s.length() && s[0] >= 'A' && s[0] <= 'Z') s.setCharAt(0, s[0] + 32);
+  return s;
+}
+
+String alertWhen(const Alert& a);
+// Morning brief from local data when the backend has none.
+String localBrief(const Data& d) {
+  static const char* LEVEL_ADJ[] = {"", "Жёлтое", "Оранжевое", "Красное"};
+  String s = "От " + temp(d.min) + " до " + temp(d.max);
+  if (d.todayDesc.length()) s += ", " + lowerFirst(d.todayDesc);
+  s += ". " + (d.rainText.length() ? d.rainText : String("Дождя не ожидается")) + ".";
+  time_t now = time(nullptr);
+  for (auto& a : d.alerts)
+    if (a.to > now) { s += " " + String(LEVEL_ADJ[a.lvl]) + " предупреждение: " + lowerFirst(a.ph) + " " + alertWhen(a) + "."; break; }
+  String hol = holidayLine(d);
+  if (hol.length()) s += " " + hol + ".";
+  if (!d.news.empty()) s += " В мире: " + d.news[0].title;
+  return s;
+}
+
 void drawBrief(const Data& d) {
   use(iSmall, C_ACCENT);
   text(ICON_COFFEE, 20, 28);
@@ -764,11 +892,12 @@ void drawBrief(const Data& d) {
   tm t;
   if (timeValid(t)) text(String(t.tm_mday) + " " + MONTHS[t.tm_mon], 220, 28, textdatum_t::baseline_right);
   rect(20, 38, 28, 3, C_ACCENT);
+  bool claude = claudeBrief(d) && !localBriefForce;
   use(fBody, C_FG);
   int y = 64;
-  for (auto& l : wrap(d.briefText.length() ? d.briefText : String("Сводка ещё не готова"), 200, 9)) { text(l, 20, y); y += 19; }
+  for (auto& l : wrap(claude ? d.briefText : localBrief(d), 200, 9)) { text(l, 20, y); y += 19; }
   use(fSmall, C_MUTED);
-  text("Claude · AEMET", 20, 232);
+  text(claude ? "Claude · AEMET" : "AEMET", 20, 232);
 }
 
 // "до 18:00" for a running warning, "с 22:00 сб до 06:00 вс" for an upcoming one.
@@ -1103,7 +1232,23 @@ void handleRoot() {
   }
   if (otaPending) h += "<br>Новая прошивка ещё не подтверждена: при сбое вернётся предыдущая.";
   h += "</p><form method=post action=/save>";
-  h += "<h2>Сервер</h2>";
+  h += "<input type=hidden name=form value=1>";
+  h += "<h2>Погода AEMET</h2>";
+  h += String("<label>Ключ API AEMET (") + (cfg.aemetKey.length() ? "задан, " : "") +
+       "пусто — не менять; выдают бесплатно на opendata.aemet.es)</label><input type=password name=akey value=\"\">";
+  field(h, "Город (как подписывать)", "city", cfg.city);
+  h += "<div class=row><div>";
+  field(h, "Код муниципалитета", "amun", cfg.aemetMun);
+  h += "</div><div>";
+  field(h, "Метеостанция", "asta", cfg.aemetStation);
+  h += "</div></div><div class=row><div>";
+  field(h, "Область предупреждений", "aarea", cfg.alertArea);
+  h += "</div><div>";
+  field(h, "Зона предупреждений", "azone", cfg.alertZone);
+  h += "</div></div><p class=muted>Хихон: муниципалитет 33024, станция 1208H (Musel), область 63 (Астурия), "
+       "зона 633302 (восточное побережье).</p>";
+  h += "<h2>Сервер (необязательно)</h2><p class=muted>Если задан, новости подбирает и переводит Claude и пишет утреннюю сводку. "
+       "Без него новости берутся из русских лент DW и BBC, сводка собирается на часах.</p>";
   field(h, "Адрес API (…/api/v1/screen)", "srv", cfg.server);
   h += String("<label>Токен устройства (") + (cfg.token.length() ? "задан, " : "") +
        "пусто — не менять)</label><input type=password name=tok value=\"\">";
@@ -1200,8 +1345,14 @@ void handleSave() {
   String oldNet = netSig();
   {
     std::lock_guard<std::mutex> lock(dataMutex);
-    cfg.server = web.arg("srv");
-    cfg.server.trim();
+    if (web.hasArg("srv")) { cfg.server = web.arg("srv"); cfg.server.trim(); }
+    if (web.arg("akey").length()) { cfg.aemetKey = web.arg("akey"); cfg.aemetKey.trim(); }
+    auto str = [](const char* n, String& v) { if (web.hasArg(n) && web.arg(n).length()) { v = web.arg(n); v.trim(); } };
+    str("city", cfg.city);
+    str("amun", cfg.aemetMun);
+    str("asta", cfg.aemetStation);
+    str("aarea", cfg.alertArea);
+    str("azone", cfg.alertZone);
     if (web.arg("tok").length()) cfg.token = web.arg("tok");
   }
   cfg.secClock = num("tclk", cfg.secClock, 3, 3600);
@@ -1213,7 +1364,7 @@ void handleSave() {
   cfg.secBrief = num("tbrief", cfg.secBrief, 3, 3600);
   cfg.briDay = num("bday", cfg.briDay, 1, 100);
   cfg.briNight = num("bnight", cfg.briNight, 1, 100);
-  cfg.nightClock = web.hasArg("nclk");
+  if (web.hasArg("form")) cfg.nightClock = web.hasArg("nclk");
   previewPct = -1;
   cfg.nightFrom = num("nfrom", cfg.nightFrom, 0, 23);
   cfg.nightTo = num("nto", cfg.nightTo, 0, 23);
@@ -1334,10 +1485,12 @@ void webInit() {
     animPhase = web.hasArg("t") ? web.arg("t").toInt() : -1;
     iconForce = web.arg("icon");
     nightFace = web.arg("night") == "1";
+    localBriefForce = web.arg("local") == "1";
     sendScreenshot(web, setup, web.arg("demo") == "1");
     animPhase = -1;
     iconForce = "";
     nightFace = false;
+    localBriefForce = false;
   });
   web.on("/api/state", HTTP_GET, [] {
     JsonDocument doc;
@@ -1460,7 +1613,7 @@ void briefService() {
     have = briefToday(data);
   }
   if (!have) {
-    if (millis() - lastBriefPoll > 120000) { lastBriefPoll = millis(); fetchNow = true; }
+    if (millis() - lastBriefPoll > 120000) { lastBriefPoll = millis(); fetchSrvNow = true; }
     return;
   }
   if (briefWindow() && briefShownDay != t.tm_yday && !showSetup() && !touchDown && !nightMode()) {
@@ -1483,7 +1636,7 @@ void setup() {
     setBri(cfg.briDay * 255 / 100);
     tft.fillScreen(TFT_BLACK);
 
-    fClock.load(f_clock); fTemp.load(f_temp); fH1.load(f_h1); fBody.load(f_body);
+    fClock.load(f_clock); fTemp.load(f_temp); fMid.load(f_mid); fH1.load(f_h1); fBody.load(f_body);
     fSmall.load(f_small); fSmallM.load(f_small_m);
     iBig.load(i_big); iMid.load(i_mid); iSmall.load(i_small);
 
@@ -1500,7 +1653,7 @@ void setup() {
   webInit();
   if (!safeMode) {
     touchInit();
-    xTaskCreatePinnedToCore(fetchTask, "fetch", 16384, nullptr, 1, nullptr, 0);
+    xTaskCreatePinnedToCore(fetchTask, "fetch", 20480, nullptr, 1, nullptr, 0);
   }
   screenSince = bootAt = millis();
 }
