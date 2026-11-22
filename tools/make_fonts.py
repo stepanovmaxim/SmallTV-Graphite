@@ -31,7 +31,7 @@ ICON_CODES = sorted(v for v in ICONS.values() if v)
 SPECS = [
     ("f_clock", "Inter.ttf", 92, 200, 32, DIGITS),
     ("f_temp", "Inter.ttf", 76, 200, 32, TEMP),
-    ("f_mid", "Inter.ttf", 40, 300, 32, TEMP + "%"),
+    ("f_mid", "Inter.ttf", 40, 300, 32, TEMP + "%., "),
     ("f_h1", "Inter.ttf", 20, 500, 18, TEXT),
     ("f_body", "Inter.ttf", 16, 400, 14, TEXT),
     ("f_small", "Inter.ttf", 13, 400, 14, TEXT),

@@ -60,6 +60,8 @@ struct Settings {
   String bgColor = "#000000";      // base background colour
   int secClock = 20, secWeather = 10, secNews = 10, newsPerCycle = 3;
   int briefFrom = 8, briefTo = 12, secBrief = 15;  // morning brief window (hours) and dwell
+  bool showRates = true;
+  int secRates = 10;
   String hostname = "smalltv";
   bool staticIp = false;
   String ip, mask, gw, dns1, dns2;
@@ -92,6 +94,8 @@ void loadSettings() {
   cfg.secNews = prefs.getInt("tnews", 10);
   cfg.newsPerCycle = prefs.getInt("nnews", 3);
   cfg.briefFrom = prefs.getInt("bfrom", 8);
+  cfg.showRates = prefs.getBool("rts", true);
+  cfg.secRates = prefs.getInt("trts", 10);
   cfg.briefTo = prefs.getInt("bto", 12);
   cfg.secBrief = prefs.getInt("tbrief", 15);
   cfg.hostname = prefs.getString("host", "smalltv");
@@ -135,6 +139,8 @@ void saveSettings() {
   prefs.putInt("tnews", cfg.secNews);
   prefs.putInt("nnews", cfg.newsPerCycle);
   prefs.putInt("bfrom", cfg.briefFrom);
+  prefs.putBool("rts", cfg.showRates);
+  prefs.putInt("trts", cfg.secRates);
   prefs.putInt("bto", cfg.briefTo);
   prefs.putInt("tbrief", cfg.secBrief);
   prefs.putString("host", cfg.hostname);
@@ -212,6 +218,8 @@ struct Data {
   String briefDay, briefText;
   time_t fetchedAt = 0;
   String error;  // last fetch error, "" when the last fetch worked
+  float eurUsd = 0, eurRub = 0, btcUsd = 0, btcChg = NAN;  // exchange rates
+  time_t ratesAt = 0;
 };
 // `data` and the cfg.server / cfg.token strings are shared with the fetch task (core 0):
 // touch them only while holding dataMutex. `view` is the main loop's own copy (core 1 only).
@@ -248,12 +256,12 @@ struct AemetCfg { String key, mun, station, area, zone; } ac;  // fetch task's c
 #include "sources.inc"
 
 volatile bool fetchSrvNow = false;
-String errWx, errAl, errNews, errSrv;
+String errWx, errAl, errNews, errSrv, errRates;
 uint32_t srvNewsAt = 0;  // millis of the last good news from the backend
 
 void publishErrors() {
   String e;
-  for (auto* x : {&errWx, &errAl, &errNews, &errSrv})
+  for (auto* x : {&errWx, &errAl, &errNews, &errSrv, &errRates})
     if (x->length()) e += (e.length() ? " · " : "") + *x;
   std::lock_guard<std::mutex> lock(dataMutex);
   data.error = e;
@@ -262,20 +270,22 @@ void publishErrors() {
 bool due(uint32_t at) { return (int32_t)(millis() - at) >= 0; }
 
 void fetchTask(void*) {
-  uint32_t nextWx = 0, nextAl = 0, nextNews = 0, nextSrv = 0;
+  uint32_t nextWx = 0, nextAl = 0, nextNews = 0, nextSrv = 0, nextFiat = 0, nextBtc = 0;
   String holDay;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(500));
     tm t;
     if (WiFi.status() != WL_CONNECTED || !getLocalTime(&t, 0) || t.tm_year < 120) continue;
-    if (fetchNow) { fetchNow = false; nextWx = nextAl = nextNews = nextSrv = millis(); }
+    if (fetchNow) { fetchNow = false; nextWx = nextAl = nextNews = nextSrv = nextFiat = nextBtc = millis(); }
     if (fetchSrvNow) { fetchSrvNow = false; nextSrv = millis(); }
     String server, token, city;
+    bool showRates;
     {
       std::lock_guard<std::mutex> lock(dataMutex);
       server = cfg.server;
       token = cfg.token;
       city = cfg.city;
+      showRates = cfg.showRates;
       ac = {cfg.aemetKey, cfg.aemetMun, cfg.aemetStation, cfg.alertArea, cfg.alertZone};
     }
     char td[11];
@@ -338,6 +348,36 @@ void fetchTask(void*) {
       continue;
     }
 
+    if (showRates && due(nextFiat)) {
+      Rates r;
+      String e;
+      bool ok = fetchFiat(r, e);
+      if (ok) {
+        std::lock_guard<std::mutex> lock(dataMutex);
+        data.eurUsd = r.eurUsd;
+        data.eurRub = r.eurRub;
+        data.ratesAt = time(nullptr);
+      }
+      errRates = ok ? "" : e;
+      nextFiat = millis() + (ok ? 60UL : 5UL) * 60 * 1000;
+      publishErrors();
+      continue;
+    }
+    if (showRates && due(nextBtc)) {
+      Rates r;
+      String e;
+      bool ok = fetchBtc(r, e);
+      if (ok) {
+        std::lock_guard<std::mutex> lock(dataMutex);
+        data.btcUsd = r.btcUsd;
+        data.btcChg = r.btcChg;
+        data.ratesAt = time(nullptr);
+      }
+      errRates = ok ? "" : e;
+      nextBtc = millis() + (ok ? 5UL : 2UL) * 60 * 1000;
+      publishErrors();
+      continue;
+    }
     if (server.length() && due(nextSrv)) {
       bool ok = false;
       HTTPClient http;
@@ -590,7 +630,7 @@ void weatherAnim(const String& name, int cx, int cy, uint32_t ms) {
 }
 
 // ---------- Screens ----------
-enum Screen { S_CLOCK = 0, S_WEATHER = 1, S_NEWS = 2, S_BRIEF = 4, S_ALERT = 5 };
+enum Screen { S_CLOCK = 0, S_WEATHER = 1, S_NEWS = 2, S_BRIEF = 4, S_ALERT = 5, S_RATES = 6 };
 Screen screen = S_CLOCK;
 uint32_t screenSince = 0, screenGen = 0;  // screenGen changes on every screen switch
 void goScreen(Screen s) { screen = s; screenSince = millis(); screenGen++; }
@@ -921,6 +961,59 @@ String alertWhen(const Alert& a) {
   return "с " + hm(a.from, isoDay(a.from) != isoDay(now)) + " до " + hm(a.to, otherDay);
 }
 
+// "1,0974", "60 783": comma decimals, thin-space thousands.
+String fmtNum(float v, int dec) {
+  char b[24];
+  snprintf(b, sizeof b, "%.*f", dec, v);
+  String s = b;
+  int end = s.indexOf('.');
+  if (end < 0) end = s.length();
+  String out;
+  for (int i = 0; i < end; i++) {
+    out += s[i];
+    int left = end - i - 1;
+    if (left > 0 && left % 3 == 0 && s[i] != '-') out += ' ';
+  }
+  if (end < (int)s.length()) out += "," + s.substring(end + 1);
+  return out;
+}
+
+void drawRates(const Data& d) {
+  use(fSmall, C_MUTED);
+  text("КУРСЫ", 20, 28);
+  if (d.ratesAt) {
+    tm t;
+    localtime_r(&d.ratesAt, &t);
+    char b[6];
+    snprintf(b, sizeof b, "%02d:%02d", t.tm_hour, t.tm_min);
+    text(b, 220, 28, textdatum_t::baseline_right);
+  }
+  rect(20, 38, 28, 3, C_ACCENT);
+  struct Row { const char* name; float v; int dec; };
+  Row rows[] = {{"EUR/USD", d.eurUsd, 4},
+                {"EUR/RUB", d.eurRub, 2},
+                {"USD/RUB", d.eurUsd > 0 ? d.eurRub / d.eurUsd : 0, 2},
+                {"BTC/USD", d.btcUsd, 0}};
+  for (int i = 0; i < 4; i++) {
+    int y = 84 + i * 46;
+    bool chg = i == 3 && !isnan(d.btcChg);
+    use(fSmallM, C_MUTED);
+    text(rows[i].name, 20, chg ? y - 10 : y - 3);
+    if (chg) {
+      use(fSmall, d.btcChg >= 0 ? 0x4CD07D : 0xFF5A52);
+      text((d.btcChg >= 0 ? "+" : "") + fmtNum(d.btcChg, 1) + "%", 20, y + 7);
+    }
+    if (rows[i].v > 0) {
+      use(fMid, C_FG);
+      text(fmtNum(rows[i].v, rows[i].dec), 220, y + 4, textdatum_t::baseline_right);
+    } else {
+      use(fBody, C_MUTED);
+      text("—", 220, y - 6, textdatum_t::baseline_right);
+    }
+    if (i < 3) rect(20, y + 17, 200, 1, C_TRACK);
+  }
+}
+
 void drawAlert(const Data& d) {
   std::vector<const Alert*> list;
   time_t now = time(nullptr);
@@ -1101,6 +1194,7 @@ void drawScreen(bool setup) {
   else if (screen == S_WEATHER) drawWeather(view);
   else if (screen == S_BRIEF) drawBrief(view);
   else if (screen == S_ALERT) drawAlert(view);
+  else if (screen == S_RATES) drawRates(view);
   else drawNews(view);
   drawHold();
 }
@@ -1188,6 +1282,7 @@ void nextScreen() {
   }
   bool hasNews = !view.news.empty();
   int nAlerts = activeAlerts(view);
+  Screen afterNews = cfg.showRates && (view.eurUsd > 0 || view.btcUsd > 0) ? S_RATES : S_CLOCK;
   switch (screen) {
     case S_CLOCK:
       screen = briefWindow() && briefToday(view) ? S_BRIEF : S_WEATHER;
@@ -1200,11 +1295,14 @@ void nextScreen() {
       // fall through
     case S_ALERT:
       if (screen == S_ALERT && ++alertIdx < nAlerts) break;
-      if (hasNews && cfg.newsPerCycle > 0) { screen = S_NEWS; newsShownThisCycle = 1; } else screen = S_CLOCK;
+      if (hasNews && cfg.newsPerCycle > 0) { screen = S_NEWS; newsShownThisCycle = 1; } else screen = afterNews;
+      break;
+    case S_RATES:
+      screen = S_CLOCK;
       break;
     default:
       newsIdx++;
-      if (++newsShownThisCycle > cfg.newsPerCycle || !hasNews) screen = S_CLOCK;
+      if (++newsShownThisCycle > cfg.newsPerCycle || !hasNews) screen = afterNews;
   }
   screenSince = millis();
   screenGen++;
@@ -1216,7 +1314,8 @@ void rotate() {
     return;
   }
   int sec = screen == S_CLOCK ? cfg.secClock : screen == S_WEATHER ? cfg.secWeather
-          : screen == S_BRIEF ? cfg.secBrief : screen == S_ALERT ? cfg.secWeather : cfg.secNews;
+          : screen == S_BRIEF ? cfg.secBrief : screen == S_ALERT ? cfg.secWeather
+          : screen == S_RATES ? cfg.secRates : cfg.secNews;
   if (millis() - screenSince >= 1000UL * sec) nextScreen();
 }
 
@@ -1387,7 +1486,11 @@ void handleRoot() {
   numField(h, "Новость", "tnews", cfg.secNews);
   h += "</div><div>";
   numField(h, "Новостей за круг", "nnews", cfg.newsPerCycle);
-  h += "</div></div><h2>Утренняя сводка Claude</h2><div class=row><div>";
+  h += "</div><div>";
+  numField(h, "Курсы", "trts", cfg.secRates);
+  h += String("</div></div><label class=chk><input type=checkbox name=rts value=1") + (cfg.showRates ? " checked" : "") +
+       "> Экран курсов: EUR/USD, EUR/RUB, USD/RUB, BTC/USD</label>";
+  h += "<h2>Утренняя сводка Claude</h2><div class=row><div>";
   numField(h, "Показывать с, ч", "bfrom", cfg.briefFrom);
   h += "</div><div>";
   numField(h, "до, ч", "bto", cfg.briefTo);
@@ -1497,12 +1600,13 @@ void handleSave() {
   cfg.secWeather = num("twx", cfg.secWeather, 3, 3600);
   cfg.secNews = num("tnews", cfg.secNews, 3, 3600);
   cfg.newsPerCycle = num("nnews", cfg.newsPerCycle, 0, 20);
+  cfg.secRates = num("trts", cfg.secRates, 3, 3600);
   cfg.briefFrom = num("bfrom", cfg.briefFrom, 0, 23);
   cfg.briefTo = num("bto", cfg.briefTo, 1, 24);
   cfg.secBrief = num("tbrief", cfg.secBrief, 3, 3600);
   cfg.briDay = num("bday", cfg.briDay, 1, 100);
   cfg.briNight = num("bnight", cfg.briNight, 1, 100);
-  if (web.hasArg("form")) { cfg.nightClock = web.hasArg("nclk"); cfg.bgAnim = web.hasArg("bga"); }
+  if (web.hasArg("form")) { cfg.nightClock = web.hasArg("nclk"); cfg.bgAnim = web.hasArg("bga"); cfg.showRates = web.hasArg("rts"); }
   {
     String c = web.arg("bgc");
     bool hex = c.length() == 7 && c[0] == '#';
@@ -1625,7 +1729,7 @@ void webInit() {
     // icon: force a weather icon; demo=1: add sample rain, holiday, warning and brief.
     int s = web.arg("s").toInt();
     bool setup = web.arg("s") == "3";
-    if (web.hasArg("s") && !setup && (s <= 2 || s == 4 || s == 5)) goScreen((Screen)s);
+    if (web.hasArg("s") && !setup && (s <= 2 || s == 4 || s == 5 || s == 6)) goScreen((Screen)s);
     animPhase = web.hasArg("t") ? web.arg("t").toInt() : -1;
     iconForce = web.arg("icon");
     sceneForce = web.arg("bg");

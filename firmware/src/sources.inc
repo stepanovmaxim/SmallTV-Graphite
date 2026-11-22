@@ -460,6 +460,42 @@ bool fetchAlerts(std::vector<Alert>& out, String& err) {
   return true;
 }
 
+// ---------- Exchange rates ----------
+struct Rates { float eurUsd = 0, eurRub = 0, btcUsd = 0, btcChg = NAN; };
+
+// EUR -> USD, RUB (open.er-api.com, free, updated daily).
+bool fetchFiat(Rates& r, String& err) {
+  JsonDocument f;
+  f["rates"]["USD"] = true;
+  f["rates"]["RUB"] = true;
+  JsonDocument d;
+  bool parsed = false;
+  int code = httpsGet("https://open.er-api.com/v6/latest/EUR", nullptr, [&](Stream& s) { parsed = !deserializeJson(d, s, DeserializationOption::Filter(f)); });
+  r.eurUsd = d["rates"]["USD"] | 0.f;
+  r.eurRub = d["rates"]["RUB"] | 0.f;
+  if (code != 200 || !parsed || r.eurUsd <= 0) { err = httpErr("Курсы", code); return false; }
+  return true;
+}
+
+// BTC/USD with the 24 h change (CoinGecko), price only from Coinbase as a fallback.
+bool fetchBtc(Rates& r, String& err) {
+  JsonDocument d;
+  bool parsed = false;
+  int code = httpsGet("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd&include_24hr_change=true", nullptr,
+                      [&](Stream& s) { parsed = !deserializeJson(d, s); });
+  if (code == 200 && parsed && (d["bitcoin"]["usd"] | 0.f) > 0) {
+    r.btcUsd = d["bitcoin"]["usd"] | 0.f;
+    r.btcChg = d["bitcoin"]["usd_24h_change"] | NAN;
+    return true;
+  }
+  JsonDocument c;
+  code = httpsGet("https://api.coinbase.com/v2/prices/BTC-USD/spot", nullptr, [&](Stream& s) { parsed = !deserializeJson(c, s); });
+  float v = atof(jstr(c["data"]["amount"]));
+  if (code == 200 && parsed && v > 0) { r.btcUsd = v; r.btcChg = NAN; return true; }
+  err = httpErr("BTC", code);
+  return false;
+}
+
 // ---------- Russian-language RSS news ----------
 struct Feed { const char* src; const char* url; };
 static const Feed FEEDS[] = {
