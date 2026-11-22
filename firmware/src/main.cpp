@@ -391,10 +391,26 @@ void drawClock(const Data& d) {
   }
 }
 
+// Upper-case for ASCII, Latin-1 letters (á→Á, ñ→Ñ) and Cyrillic (а→А, ё→Ё) in UTF-8.
+String upper(const String& in) {
+  String out = in;
+  for (size_t i = 0; i < out.length(); i++) {
+    uint8_t c = out[i];
+    if (c >= 'a' && c <= 'z') { out.setCharAt(i, c - 32); continue; }
+    if (i + 1 >= out.length()) break;
+    uint8_t n = out[i + 1];
+    if (c == 0xC3 && n >= 0xA0 && n <= 0xBE && n != 0xB7) { out.setCharAt(i + 1, n - 0x20); i++; }
+    else if (c == 0xD0 && n >= 0xB0 && n <= 0xBF) { out.setCharAt(i + 1, n - 0x20); i++; }
+    else if (c == 0xD1 && n >= 0x80 && n <= 0x8F) { out.setCharAt(i, 0xD0); out.setCharAt(i + 1, n + 0x20); i++; }
+    else if (c == 0xD1 && n == 0x91) { out.setCharAt(i, 0xD0); out.setCharAt(i + 1, 0x81); i++; }
+    else if (c >= 0xC0) i++;
+  }
+  return out;
+}
+
 void drawWeather(const Data& d) {
   use(fSmall, C_MUTED);
-  String head = d.city.length() ? d.city : String("Погода");
-  head.toUpperCase();
+  String head = upper(d.city.length() ? d.city : String("Погода"));
   text(head + " · AEMET", 20, 30);
   if (!d.hasWeather) {
     use(fBody, C_FG);
