@@ -1,0 +1,5 @@
+firmware/.pio/
+server/node_modules/
+server/.env
+server/translations.json
+tools/fonts/*.css

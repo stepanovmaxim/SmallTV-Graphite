@@ -1,0 +1,19 @@
+{
+  "name": "smalltv-graphite-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Weather (AEMET) and Spanish news in Russian for the SmallTV Graphite firmware",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.js",
+    "once": "node --env-file-if-exists=.env src/index.js --once"
+  },
+  "engines": {
+    "node": ">=20.12"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.12.0",
+    "zod": "^4.6.7"
+  }
+}
