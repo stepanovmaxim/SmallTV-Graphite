@@ -47,8 +47,6 @@ static constexpr uint32_t C_TRACK = 0x222222;
 // ---------- Settings ----------
 struct Settings {
   String ssid, pass;
-  String server;  // full URL of /api/v1/screen
-  String token;
   String adminPass;  // protects settings and /update when set
   // AEMET OpenData: API key, municipality, observation station, warning area and zone.
   String aemetKey, aemetMun = "33024", aemetStation = "1208H", alertArea = "63", alertZone = "633302";
@@ -62,6 +60,9 @@ struct Settings {
   int briefFrom = 8, briefTo = 12, secBrief = 15;  // morning brief window (hours) and dwell
   bool showRates = true;
   int secRates = 10;
+  uint32_t newsMask = 3;           // bits = FEEDS[] in sources.inc (DW + BBC)
+  String ownFeedName, ownFeedUrl;  // optional extra RSS feed
+  int newsEvery = 30;              // news refresh, minutes
   String hostname = "smalltv";
   bool staticIp = false;
   String ip, mask, gw, dns1, dns2;
@@ -73,8 +74,6 @@ void loadSettings() {
   prefs.begin("graphite", true);
   cfg.ssid = prefs.getString("ssid", "");
   cfg.pass = prefs.getString("pass", "");
-  cfg.server = prefs.getString("srv", "");
-  cfg.token = prefs.getString("tok", "");
   cfg.adminPass = prefs.getString("adm", "");
   cfg.aemetKey = prefs.getString("akey", "");
   cfg.aemetMun = prefs.getString("amun", "33024");
@@ -96,6 +95,10 @@ void loadSettings() {
   cfg.briefFrom = prefs.getInt("bfrom", 8);
   cfg.showRates = prefs.getBool("rts", true);
   cfg.secRates = prefs.getInt("trts", 10);
+  cfg.newsMask = prefs.getUInt("nsrc", 3);
+  cfg.ownFeedName = prefs.getString("nname", "");
+  cfg.ownFeedUrl = prefs.getString("nurl", "");
+  cfg.newsEvery = prefs.getInt("nint", 30);
   cfg.briefTo = prefs.getInt("bto", 12);
   cfg.secBrief = prefs.getInt("tbrief", 15);
   cfg.hostname = prefs.getString("host", "smalltv");
@@ -118,8 +121,8 @@ void saveSettings() {
   prefs.begin("graphite", false);
   prefs.putString("ssid", cfg.ssid);
   prefs.putString("pass", cfg.pass);
-  prefs.putString("srv", cfg.server);
-  prefs.putString("tok", cfg.token);
+  prefs.remove("srv");  // the VPS backend is gone
+  prefs.remove("tok");
   prefs.putString("adm", cfg.adminPass);
   prefs.putString("akey", cfg.aemetKey);
   prefs.putString("amun", cfg.aemetMun);
@@ -141,6 +144,10 @@ void saveSettings() {
   prefs.putInt("bfrom", cfg.briefFrom);
   prefs.putBool("rts", cfg.showRates);
   prefs.putInt("trts", cfg.secRates);
+  prefs.putUInt("nsrc", cfg.newsMask);
+  prefs.putString("nname", cfg.ownFeedName);
+  prefs.putString("nurl", cfg.ownFeedUrl);
+  prefs.putInt("nint", cfg.newsEvery);
   prefs.putInt("bto", cfg.briefTo);
   prefs.putInt("tbrief", cfg.secBrief);
   prefs.putString("host", cfg.hostname);
@@ -199,9 +206,9 @@ void crashGuard() {
   safeMode = rtcCrashes >= 3;
 }
 
-// ---------- Data from the server ----------
+// ---------- Data ----------
 struct Day { String d, icon; int max = 0, min = 0; };
-struct News { String title, summary, src; time_t ts = 0; };
+struct News { String title, src; time_t ts = 0; };
 struct Alert { int lvl = 1; String ph, txt; time_t from = 0, to = 0; };
 struct Holiday { String d, n; };
 struct Data {
@@ -215,53 +222,31 @@ struct Data {
   std::vector<News> news;
   std::vector<Alert> alerts;
   std::vector<Holiday> hol;
-  String briefDay, briefText;
   time_t fetchedAt = 0;
   String error;  // last fetch error, "" when the last fetch worked
   float eurUsd = 0, eurRub = 0, btcUsd = 0, btcChg = NAN;  // exchange rates
   time_t ratesAt = 0;
 };
-// `data` and the cfg.server / cfg.token strings are shared with the fetch task (core 0):
+// `data` and the cfg strings are shared with the fetch task (core 0):
 // touch them only while holding dataMutex. `view` is the main loop's own copy (core 1 only).
 Data data, view;
 std::mutex dataMutex;
 volatile bool fetchNow = true;
+volatile bool fetchWxNow = false, fetchNewsNow = false, fetchRatesNow = false;  // after a settings change
 
 void setError(const String& e) {
   std::lock_guard<std::mutex> lock(dataMutex);
   data.error = e;
 }
 
-// Optional backend (VPS): Claude-picked world news and the morning brief. Weather, warnings and
-// holidays come from the clock's own sources below.
-bool parsePayload(const String& body, Data& out) {
-  JsonDocument doc;
-  if (deserializeJson(doc, body)) return false;
-  for (JsonObject n : doc["news"].as<JsonArray>()) {
-    News item;
-    item.title = n["t"] | "";
-    item.src = n["src"] | "";
-    item.ts = n["ts"] | 0;
-    if (item.title.length()) out.news.push_back(item);
-  }
-  JsonObject b = doc["brief"];
-  if (!b.isNull()) {
-    out.briefDay = b["d"] | "";
-    out.briefText = b["t"] | "";
-  }
-  return true;
-}
-
 struct AemetCfg { String key, mun, station, area, zone; } ac;  // fetch task's copy of the settings
 #include "sources.inc"
 
-volatile bool fetchSrvNow = false;
-String errWx, errAl, errNews, errSrv, errRates;
-uint32_t srvNewsAt = 0;  // millis of the last good news from the backend
+String errWx, errAl, errNews, errRates;
 
 void publishErrors() {
   String e;
-  for (auto* x : {&errWx, &errAl, &errNews, &errSrv, &errRates})
+  for (auto* x : {&errWx, &errAl, &errNews, &errRates})
     if (x->length()) e += (e.length() ? " · " : "") + *x;
   std::lock_guard<std::mutex> lock(dataMutex);
   data.error = e;
@@ -270,21 +255,27 @@ void publishErrors() {
 bool due(uint32_t at) { return (int32_t)(millis() - at) >= 0; }
 
 void fetchTask(void*) {
-  uint32_t nextWx = 0, nextAl = 0, nextNews = 0, nextSrv = 0, nextFiat = 0, nextBtc = 0;
+  uint32_t nextWx = 0, nextAl = 0, nextNews = 0, nextFiat = 0, nextBtc = 0;
   String holDay;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(500));
     tm t;
     if (WiFi.status() != WL_CONNECTED || !getLocalTime(&t, 0) || t.tm_year < 120) continue;
-    if (fetchNow) { fetchNow = false; nextWx = nextAl = nextNews = nextSrv = nextFiat = nextBtc = millis(); }
-    if (fetchSrvNow) { fetchSrvNow = false; nextSrv = millis(); }
-    String server, token, city;
+    if (fetchNow) { fetchNow = false; nextWx = nextAl = nextNews = nextFiat = nextBtc = millis(); }
+    if (fetchWxNow) { fetchWxNow = false; nextWx = nextAl = millis(); }
+    if (fetchNewsNow) { fetchNewsNow = false; nextNews = millis(); }
+    if (fetchRatesNow) { fetchRatesNow = false; nextFiat = nextBtc = millis(); }
+    String city, ownName, ownUrl;
     bool showRates;
+    uint32_t newsMask;
+    int newsEvery;
     {
       std::lock_guard<std::mutex> lock(dataMutex);
-      server = cfg.server;
-      token = cfg.token;
       city = cfg.city;
+      ownName = cfg.ownFeedName;
+      ownUrl = cfg.ownFeedUrl;
+      newsMask = cfg.newsMask;
+      newsEvery = cfg.newsEvery;
       showRates = cfg.showRates;
       ac = {cfg.aemetKey, cfg.aemetMun, cfg.aemetStation, cfg.alertArea, cfg.alertZone};
     }
@@ -378,53 +369,16 @@ void fetchTask(void*) {
       publishErrors();
       continue;
     }
-    if (server.length() && due(nextSrv)) {
-      bool ok = false;
-      HTTPClient http;
-      WiFiClientSecure tls;
-      WiFiClient plain;
-      tls.setInsecure();
-      http.setTimeout(15000);
-      http.setConnectTimeout(10000);
-      if (server.startsWith("https://") ? http.begin(tls, server) : http.begin(plain, server)) {
-        http.addHeader("X-Device-Token", token);
-        int code = http.GET();
-        Data fresh;
-        if (code == 200 && parsePayload(http.getString(), fresh)) {
-          ok = true;
-          std::lock_guard<std::mutex> lock(dataMutex);
-          if (!fresh.news.empty()) { data.news = fresh.news; srvNewsAt = millis(); }
-          data.briefDay = fresh.briefDay;
-          data.briefText = fresh.briefText;
-        }
-        errSrv = ok ? "" : httpErr("VPS", code);
-        http.end();
-      } else {
-        errSrv = "VPS: bad URL";
-      }
-      nextSrv = millis() + (ok ? 10UL : 1UL) * 60 * 1000;
-      publishErrors();
-      continue;
-    }
-    if (!server.length()) errSrv = "";
-
-    // Russian-language RSS when there is no backend or it has not delivered news for 40 minutes.
-    bool srvFresh = server.length() && srvNewsAt && millis() - srvNewsAt < 40UL * 60 * 1000;
     if (due(nextNews)) {
-      if (srvFresh) {
-        errNews = "";
-        nextNews = millis() + 5UL * 60 * 1000;
-        continue;
-      }
       std::vector<News> n;
       String e;
-      bool ok = fetchNews(n, 10, e);
+      bool ok = fetchNews(n, 12, newsMask, ownName, ownUrl, e);
       if (ok) {
         std::lock_guard<std::mutex> lock(dataMutex);
         data.news = n;
       }
-      errNews = ok ? "" : e;
-      nextNews = millis() + (ok ? 30UL : 5UL) * 60 * 1000;
+      errNews = e;  // also reports a single dead feed while the others work
+      nextNews = millis() + (ok ? (uint32_t)newsEvery : 5UL) * 60 * 1000;
       publishErrors();
     }
   }
@@ -661,7 +615,6 @@ bool isNight() {
 }
 bool nightAwake() { return nightWakeUntil && (int32_t)(nightWakeUntil - millis()) > 0; }
 bool nightFace = false;  // /screen.bmp?night=1 test hook
-bool localBriefForce = false;  // /screen.bmp?s=4&local=1 test hook
 bool nightMode() { return nightFace || (cfg.nightClock && isNight() && !nightAwake()); }
 uint32_t animMs() { return animPhase >= 0 ? (uint32_t)animPhase : millis(); }
 
@@ -685,7 +638,7 @@ String holidayLine(const Data& d) {
   return "";
 }
 
-// Warnings that have not expired yet, most severe first (the server sorts them).
+// Warnings that have not expired yet, most severe first (fetchAlerts sorts them).
 int activeAlerts(const Data& d) {
   time_t now = time(nullptr);
   int n = 0;
@@ -699,13 +652,8 @@ int topLevel(const Data& d) {
   return lvl;
 }
 
-// Claude's brief from the backend for today, if there is one.
-bool claudeBrief(const Data& d) {
-  tm t;
-  return d.briefText.length() && timeValid(t) && d.briefDay == isoDay(time(nullptr));
-}
-// Something to show on the morning screen: Claude's brief or one built from local data.
-bool briefToday(const Data& d) { return claudeBrief(d) || d.hasWeather; }
+// The morning screen is built from local data, so it needs the weather.
+bool briefToday(const Data& d) { return d.hasWeather; }
 bool briefWindow() {
   tm t;
   return timeValid(t) && t.tm_hour >= cfg.briefFrom && t.tm_hour < cfg.briefTo;
@@ -939,12 +887,11 @@ void drawBrief(const Data& d) {
   text("ДОБРОЕ УТРО", 42, 28);
   tm t;
   rect(20, 38, 28, 3, C_ACCENT);
-  bool claude = claudeBrief(d) && !localBriefForce;
   use(fBody, C_FG);
   int y = 64;
-  for (auto& l : wrap(claude ? d.briefText : localBrief(d), 200, 9)) { text(l, 20, y); y += 19; }
+  for (auto& l : wrap(localBrief(d), 200, 9)) { text(l, 20, y); y += 19; }
   use(fBody, C_MUTED);
-  text(claude ? "Claude · AEMET" : "AEMET", 20, 232);
+  text("AEMET", 20, 232);
 }
 
 // "до 18:00" for a running warning, "с 22:00 сб до 06:00 вс" for an upcoming one.
@@ -1252,7 +1199,6 @@ void sendScreenshot(WebServer& srv, bool setup, bool demo) {
       a.from = now - 600; a.to = now + 7 * 3600;
       view.alerts.push_back(a);
     }
-    if (!view.briefText.length()) { view.briefDay = isoDay(now); view.briefText = "До 17°, облачно, после обеда дождь. Жёлтое предупреждение: волны до 4 м до 18:00. В мире: переговоры COP31 завершились без соглашения."; }
   }
   cv = &strip;
   ox = 0;
@@ -1429,6 +1375,9 @@ button.net{display:block;width:100%;text-align:left;background:#141414;color:#f2
 .rng{padding:0;accent-color:#ff8a3d}label.chk{color:#f2f2f2;font-size:14px;margin-top:16px}.sw{display:flex;flex-wrap:wrap;gap:6px}
 .sw button{margin-top:8px;color:#f2f2f2;border:1px solid #444;padding:8px 10px;font-size:13px}label.chk input{width:auto;margin-right:8px}
 .radios label{display:inline-block;color:#f2f2f2;font-size:14px;margin-right:18px}.radios input{width:auto;margin-right:6px}
+.feeds{display:grid;grid-template-columns:1fr 1fr;column-gap:10px}.feeds label.chk{margin-top:8px}
+.grp{grid-column:1/-1;color:#9a9a9a;font-size:13px;margin-top:14px}
+select{width:100%;background:#141414;color:#f2f2f2;border:1px solid #333;border-radius:8px;padding:9px}
 </style></head><body>)";
 
 void field(String& h, const char* label, const char* name, const String& value, const char* type = "text") {
@@ -1463,11 +1412,29 @@ void handleRoot() {
   field(h, "Зона предупреждений", "azone", cfg.alertZone);
   h += "</div></div><p class=muted>Хихон: муниципалитет 33024, станция 1208H (Musel), область 63 (Астурия), "
        "зона 633302 (восточное побережье).</p>";
-  h += "<h2>Сервер (необязательно)</h2><p class=muted>Если задан, новости подбирает и переводит Claude и пишет утреннюю сводку. "
-       "Без него новости берутся из русских лент DW и BBC, сводка собирается на часах.</p>";
-  field(h, "Адрес API (…/api/v1/screen)", "srv", cfg.server);
-  h += String("<label>Токен устройства (") + (cfg.token.length() ? "задан, " : "") +
-       "пусто — не менять)</label><input type=password name=tok value=\"\">";
+  h += "<h2>Новости</h2><p class=muted>Заголовки из выбранных лент чередуются, сначала свежие.</p><div class=feeds>";
+  {
+    const char* group = "";
+    for (int i = 0; i < N_FEEDS; i++) {
+      if (strcmp(group, FEEDS[i].group)) { group = FEEDS[i].group; h += String("<div class=grp>") + group + "</div>"; }
+      h += String("<label class=chk><input type=checkbox name=nf") + i + " value=1" + (cfg.newsMask & (1UL << i) ? " checked" : "") +
+           "> " + FEEDS[i].src + "</label>";
+    }
+  }
+  h += "</div><div class=row><div style=\"flex:1\">";
+  field(h, "Своя лента: название", "nname", cfg.ownFeedName);
+  h += "</div><div style=\"flex:2\">";
+  field(h, "Адрес RSS", "nurl", cfg.ownFeedUrl);
+  h += "</div></div><label>Обновлять новости</label><select name=nint>";
+  for (int m : {10, 15, 30, 60, 120, 180}) {
+    h += String("<option value=") + m + (cfg.newsEvery == m ? " selected" : "") + ">" +
+         (m < 60 ? "каждые " + String(m) + " мин" : m == 60 ? String("каждый час") : "каждые " + String(m / 60) + " ч") + "</option>";
+  }
+  h += "</select>";
+  {
+    std::lock_guard<std::mutex> lock(dataMutex);
+    if (data.news.size()) h += "<p class=muted>Сейчас загружено заголовков: " + String(data.news.size()) + ".</p>";
+  }
   h += "<h2>Экраны, секунд</h2><div class=row><div>";
   numField(h, "Часы", "tclk", cfg.secClock);
   h += "</div><div>";
@@ -1480,7 +1447,7 @@ void handleRoot() {
   numField(h, "Курсы", "trts", cfg.secRates);
   h += String("</div></div><label class=chk><input type=checkbox name=rts value=1") + (cfg.showRates ? " checked" : "") +
        "> Экран курсов: EUR/USD, EUR/RUB, USD/RUB, BTC/USD</label>";
-  h += "<h2>Утренняя сводка Claude</h2><div class=row><div>";
+  h += "<h2>Утренняя сводка</h2><div class=row><div>";
   numField(h, "Показывать с, ч", "bfrom", cfg.briefFrom);
   h += "</div><div>";
   numField(h, "до, ч", "bto", cfg.briefTo);
@@ -1574,9 +1541,13 @@ void handleSave() {
     }
   }
   String oldNet = netSig();
+  // Refetch only what the change affects (AEMET limits requests).
+  auto wxSig = [] { return cfg.aemetKey + "|" + cfg.aemetMun + "|" + cfg.aemetStation + "|" + cfg.alertArea + "|" + cfg.alertZone + "|" + cfg.city; };
+  auto newsSig = [] { return String(cfg.newsMask) + "|" + cfg.ownFeedName + "|" + cfg.ownFeedUrl; };
+  String oldWx = wxSig(), oldNews = newsSig();
+  bool oldRates = cfg.showRates;
   {
     std::lock_guard<std::mutex> lock(dataMutex);
-    if (web.hasArg("srv")) { cfg.server = web.arg("srv"); cfg.server.trim(); }
     if (web.arg("akey").length()) { cfg.aemetKey = web.arg("akey"); cfg.aemetKey.trim(); }
     auto str = [](const char* n, String& v) { if (web.hasArg(n) && web.arg(n).length()) { v = web.arg(n); v.trim(); } };
     str("city", cfg.city);
@@ -1584,13 +1555,20 @@ void handleSave() {
     str("asta", cfg.aemetStation);
     str("aarea", cfg.alertArea);
     str("azone", cfg.alertZone);
-    if (web.arg("tok").length()) cfg.token = web.arg("tok");
+    if (web.hasArg("form")) {
+      uint32_t m = 0;
+      for (int i = 0; i < N_FEEDS; i++) if (web.hasArg("nf" + String(i))) m |= 1UL << i;
+      cfg.newsMask = m;
+      cfg.ownFeedName = web.arg("nname"); cfg.ownFeedName.trim();
+      cfg.ownFeedUrl = web.arg("nurl"); cfg.ownFeedUrl.trim();
+    }
   }
   cfg.secClock = num("tclk", cfg.secClock, 3, 3600);
   cfg.secWeather = num("twx", cfg.secWeather, 3, 3600);
   cfg.secNews = num("tnews", cfg.secNews, 3, 3600);
   cfg.newsPerCycle = num("nnews", cfg.newsPerCycle, 0, 20);
   cfg.secRates = num("trts", cfg.secRates, 3, 3600);
+  cfg.newsEvery = num("nint", cfg.newsEvery, 5, 24 * 60);
   cfg.briefFrom = num("bfrom", cfg.briefFrom, 0, 23);
   cfg.briefTo = num("bto", cfg.briefTo, 1, 24);
   cfg.secBrief = num("tbrief", cfg.secBrief, 3, 3600);
@@ -1629,7 +1607,9 @@ void handleSave() {
   if (web.arg("adm") == "-") cfg.adminPass = "";
   else if (web.arg("adm").length()) cfg.adminPass = web.arg("adm");
   saveSettings();
-  fetchNow = true;
+  if (wxSig() != oldWx) fetchWxNow = true;
+  if (newsSig() != oldNews) fetchNewsNow = true;
+  if (cfg.showRates && !oldRates) fetchRatesNow = true;
   if (netSig() != oldNet || forceAp) {
     String where = cfg.staticIp ? "http://" + cfg.ip + "/" : "http://" + cfg.hostname + ".local/";
     web.send(200, "text/html; charset=utf-8",
@@ -1724,19 +1704,19 @@ void webInit() {
     iconForce = web.arg("icon");
     sceneForce = web.arg("bg");
     nightFace = web.arg("night") == "1";
-    localBriefForce = web.arg("local") == "1";
     sendScreenshot(web, setup, web.arg("demo") == "1");
     animPhase = -1;
     iconForce = "";
     sceneForce = "";
     nightFace = false;
-    localBriefForce = false;
   });
   web.on("/api/state", HTTP_GET, [] {
     JsonDocument doc;
     doc["fw"] = FW_VERSION;
     doc["screen"] = (int)screen;
     doc["heap"] = ESP.getFreeHeap();
+    doc["maxBlock"] = ESP.getMaxAllocHeap();
+    doc["minHeap"] = ESP.getMinFreeHeap();
     doc["maxAlloc"] = ESP.getMaxAllocHeap();
     doc["rssi"] = WiFi.RSSI();
     doc["safe"] = safeMode;
@@ -1837,7 +1817,7 @@ void wifiService() {
 }
 
 // ---------- Main ----------
-uint32_t lastRender = 0, lastAnim = 0, bootAt = 0, lastBriefPoll = 0;
+uint32_t lastRender = 0, lastAnim = 0, bootAt = 0;
 int lastSecond = -1, briefShownDay = -1;
 uint32_t lastGen = 0;
 
@@ -1853,10 +1833,7 @@ void briefService() {
     std::lock_guard<std::mutex> lock(dataMutex);
     have = briefToday(data);
   }
-  if (!have) {
-    if (millis() - lastBriefPoll > 120000) { lastBriefPoll = millis(); fetchSrvNow = true; }
-    return;
-  }
+  if (!have) return;
   if (briefWindow() && briefShownDay != t.tm_yday && !showSetup() && !touchDown && !nightMode()) {
     briefShownDay = t.tm_yday;
     goScreen(S_BRIEF);

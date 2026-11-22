@@ -151,6 +151,7 @@ std::vector<Holiday> upcomingHolidays(const String& today, size_t n) {
 
 // ---------- HTTPS ----------
 // GET a URL; on HTTP 200 hands the body stream to `body`. Returns the HTTP code (<0 = transport error).
+String tlsErr;  // last TLS failure reason from httpsGet
 template <typename F>
 int httpsGet(const String& url, const char* apiKey, F body) {
   WiFiClientSecure tls;
@@ -164,6 +165,11 @@ int httpsGet(const String& url, const char* apiKey, F body) {
   if (!http.begin(tls, url)) return -100;
   if (apiKey && *apiKey) http.addHeader("api_key", apiKey);
   int code = http.GET();
+  if (code < 0) {  // keep the TLS reason and the memory picture for the error line
+    char e[64];
+    tlsErr = tls.lastError(e, sizeof e) ? String(e) : String();
+    tlsErr += " heap " + String(ESP.getFreeHeap() / 1024) + "/" + String(ESP.getMaxAllocHeap() / 1024) + "K";
+  }
   if (code == 200) {
     Stream& s = http.getStream();
     s.setTimeout(10000);
@@ -497,11 +503,25 @@ bool fetchBtc(Rates& r, String& err) {
 }
 
 // ---------- Russian-language RSS news ----------
-struct Feed { const char* src; const char* url; };
+struct Feed { const char* src; const char* url; const char* group; };
+// Index = bit in cfg.newsMask; append new feeds at the end so saved choices keep their meaning.
 static const Feed FEEDS[] = {
-  {"DW", "https://rss.dw.com/xml/rss-ru-news"},
-  {"BBC", "https://feeds.bbci.co.uk/russian/rss.xml"},
+  {"DW", "https://rss.dw.com/xml/rss-ru-news", "Зарубежные"},
+  {"BBC", "https://feeds.bbci.co.uk/russian/rss.xml", "Зарубежные"},
+  {"Meduza", "https://meduza.io/rss/all", "Зарубежные"},
+  {"Свобода", "https://www.svoboda.org/api/", "Зарубежные"},
+  {"Euronews", "https://ru.euronews.com/rss", "Зарубежные"},
+  {"Новая газета", "https://novayagazeta.eu/feed/rss", "Зарубежные"},
+  {"ТАСС", "https://tass.ru/rss/v2.xml", "Российские"},
+  {"Интерфакс", "https://www.interfax.ru/rss", "Российские"},
+  {"Lenta.ru", "https://lenta.ru/rss/news", "Российские"},
+  {"Коммерсантъ", "https://www.kommersant.ru/rss/news.xml", "Российские"},
+  {"Ведомости", "https://www.vedomosti.ru/rss/news", "Российские"},
+  {"Хабр", "https://habr.com/ru/rss/news/", "Технологии"},
+  {"3DNews", "https://3dnews.ru/news/rss/", "Технологии"},
+  {"iXBT", "https://www.ixbt.com/export/news/rss.xml", "Технологии"},
 };
+static const int N_FEEDS = sizeof(FEEDS) / sizeof(FEEDS[0]);
 
 String xmlText(String s) {
   int a = s.indexOf("<![CDATA[");
@@ -540,11 +560,14 @@ String xmlText(String s) {
   return o;
 }
 
-bool fetchFeed(const Feed& feed, std::vector<News>& out, size_t maxItems, String& err) {
+// Streams the feed and keeps only <title> and <pubDate> of each <item>: some feeds carry the whole
+// article in every item (Meduza, Novaya Gazeta: 20-40 KB each), which must never be buffered.
+bool fetchFeed(const String& src, const String& url, std::vector<News>& out, size_t maxItems, String& err) {
   size_t before = out.size();
-  int code = httpsGet(feed.url, nullptr, [&](Stream& s) {
-    String buf;
-    buf.reserve(4096);
+  int code = httpsGet(url, nullptr, [&](Stream& s) {
+    String buf, title, pub;
+    buf.reserve(2048);
+    bool inItem = false;
     char chunk[513];
     uint32_t start = millis();
     while (millis() - start < 30000) {
@@ -553,36 +576,66 @@ bool fetchFeed(const Feed& feed, std::vector<News>& out, size_t maxItems, String
       chunk[n] = 0;
       buf += chunk;
       for (;;) {
-        int a = buf.indexOf("<item");
-        if (a < 0) { if (buf.length() > 1024) buf.remove(0, buf.length() - 16); break; }
-        int b = buf.indexOf("</item>", a);
-        if (b < 0) { if (a > 0) buf.remove(0, a); if (buf.length() > 12000) buf = ""; break; }
-        String item = buf.substring(a, b);
-        buf.remove(0, b + 7);
+        if (!inItem) {
+          int a = buf.indexOf("<item");
+          if (a < 0) { if (buf.length() > 16) buf.remove(0, buf.length() - 16); break; }
+          buf.remove(0, a + 5);
+          inItem = true;
+          title = pub = "";
+          continue;
+        }
+        int end = buf.indexOf("</item>");
+        int keep = -1;  // start of a wanted tag whose closing part has not arrived yet
+        auto grab = [&](const char* name, String& v) {
+          if (v.length()) return;
+          String o = String("<") + name + ">", c = String("</") + name + ">";
+          int a = buf.indexOf(o);
+          if (a < 0 || (end >= 0 && a > end)) return;
+          int b = buf.indexOf(c, a);
+          if (b < 0) { if (end < 0) keep = keep < 0 ? a : min(keep, a); return; }
+          v = buf.substring(a + o.length(), b);
+          if (!v.length()) v = " ";
+        };
+        grab("title", title);
+        grab("pubDate", pub);
+        if (end < 0) {  // item goes on: drop everything we do not need
+          int cut = keep >= 0 ? keep : max(0, (int)buf.length() - 16);
+          if (cut > 0) buf.remove(0, cut);
+          if (buf.length() > 8192) { buf = ""; inItem = false; }  // a runaway tag
+          break;
+        }
+        buf.remove(0, end + 7);
+        inItem = false;
         News n2;
-        n2.title = xmlText(xmlTag(item, "title"));
+        n2.title = xmlText(title);
         // BBC titles are often two sentences: keep the first one.
         int dot = n2.title.indexOf(". ");
         if (n2.title.length() > 80 && dot > 30) n2.title = n2.title.substring(0, dot);
-        n2.src = feed.src;
-        n2.ts = parseRfc822(xmlTag(item, "pubDate"));
+        n2.src = src;
+        n2.ts = parseRfc822(pub);
         if (n2.title.length()) out.push_back(n2);
         if (out.size() - before >= maxItems) return;
       }
     }
   });
-  if (code != 200) err = httpErr(feed.src, code);
+  if (code != 200) err = httpErr(src.c_str(), code) + (code < 0 ? " (" + tlsErr + ")" : String());
+  else if (out.size() == before) err = src + ": нет новостей";
   return out.size() > before;
 }
 
-// Freshest items from all feeds, alternating outlets, at most `n`.
-bool fetchNews(std::vector<News>& out, size_t n, String& err) {
+// Freshest items from the chosen feeds (bits of `mask` plus an optional own feed), alternating
+// outlets, at most `n`.
+bool fetchNews(std::vector<News>& out, size_t n, uint32_t mask, const String& ownName, const String& ownUrl, String& err) {
+  std::vector<std::pair<String, String>> feeds;
+  for (int i = 0; i < N_FEEDS; i++) if (mask & (1UL << i)) feeds.push_back({FEEDS[i].src, FEEDS[i].url});
+  if (ownUrl.startsWith("http")) feeds.push_back({ownName.length() ? ownName : String("Своя лента"), ownUrl});
+  if (feeds.empty()) { out.clear(); return true; }
   std::vector<std::vector<News>> lists;
   bool any = false;
-  for (auto& f : FEEDS) {
+  for (auto& f : feeds) {
     std::vector<News> l;
     String e;
-    if (fetchFeed(f, l, 8, e)) any = true; else if (e.length()) err = e;
+    if (fetchFeed(f.first, f.second, l, 6, e)) any = true; else if (e.length()) err += (err.length() ? " · " : "") + e;
     std::sort(l.begin(), l.end(), [](const News& a, const News& b) { return a.ts > b.ts; });
     lists.push_back(l);
     vTaskDelay(pdMS_TO_TICKS(200));
