@@ -709,27 +709,24 @@ void drawClock(const Data& d) {
     text(s, x + 20, 157);
   }
 
-  rect(30, 168, 180, 2, C_TRACK);
-  if (ok) rect(30, 168, 180 * t.tm_sec / 59, 2, C_ACCENT);
-
   // Bottom: temperature now (left) and humidity (right).
   use(fSmall, C_MUTED);
-  text(d.city.length() ? d.city : cfg.city, 20, 190);
-  text("влажность", 220, 190, textdatum_t::baseline_right);
+  text(d.city.length() ? d.city : cfg.city, 20, 180);
+  text("влажность", 220, 180, textdatum_t::baseline_right);
   if (d.hasWeather) {
     String ic = d.icon == "partly_n" ? "moon" : d.icon;
-    weatherIcon(d.icon, 33, 211, iMid, iSmall, 24);
+    weatherIcon(d.icon, 33, 199, iMid, iSmall, 24);
     use(fMid, C_FG);
-    text(temp(d.t), 52, 226);
+    text(temp(d.t), 52, 214);
     if (d.hum >= 0) {
       use(fMid, C_FG);
       String h = String(d.hum) + "%";
-      text(h, 220, 226, textdatum_t::baseline_right);
-      glyph(iMid, ICON_DROPLET, 220 - width(h) - 16, 211, C_RAIN);
+      text(h, 220, 214, textdatum_t::baseline_right);
+      glyph(iMid, ICON_DROPLET, 220 - width(h) - 16, 199, C_RAIN);
     }
   } else {
     use(fMid, C_MUTED);
-    text("—", 20, 226);
+    text("—", 20, 214);
   }
 
   int lvl = topLevel(d);
