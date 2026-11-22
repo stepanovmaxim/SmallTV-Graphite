@@ -508,10 +508,8 @@ struct Feed { const char* src; const char* url; const char* group; };
 static const Feed FEEDS[] = {
   {"DW", "https://rss.dw.com/xml/rss-ru-news", "Зарубежные"},
   {"BBC", "https://feeds.bbci.co.uk/russian/rss.xml", "Зарубежные"},
-  {"Meduza", "https://meduza.io/rss/all", "Зарубежные"},
   {"Свобода", "https://www.svoboda.org/api/", "Зарубежные"},
   {"Euronews", "https://ru.euronews.com/rss", "Зарубежные"},
-  {"Новая газета", "https://novayagazeta.eu/feed/rss", "Зарубежные"},
   {"ТАСС", "https://tass.ru/rss/v2.xml", "Российские"},
   {"Интерфакс", "https://www.interfax.ru/rss", "Российские"},
   {"Lenta.ru", "https://lenta.ru/rss/news", "Российские"},
@@ -561,7 +559,7 @@ String xmlText(String s) {
 }
 
 // Streams the feed and keeps only <title> and <pubDate> of each <item>: some feeds carry the whole
-// article in every item (Meduza, Novaya Gazeta: 20-40 KB each), which must never be buffered.
+// article in every item (20-40 KB each), which must never be buffered.
 bool fetchFeed(const String& src, const String& url, std::vector<News>& out, size_t maxItems, String& err) {
   size_t before = out.size();
   int code = httpsGet(url, nullptr, [&](Stream& s) {
