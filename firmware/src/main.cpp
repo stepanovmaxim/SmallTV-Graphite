@@ -537,8 +537,8 @@ String holidayLine(const Data& d) {
   if (d.hol.empty() || time(nullptr) < 1700000000) return "";
   time_t now = time(nullptr);
   String today = isoDay(now), tomorrow = isoDay(now + 86400);
-  for (auto& h : d.hol) if (h.d == today) return "Сегодня праздник: " + h.n;
-  for (auto& h : d.hol) if (h.d == tomorrow) return "Завтра праздник: " + h.n;
+  for (auto& h : d.hol) if (h.d == today) return "Сегодня: " + h.n;
+  for (auto& h : d.hol) if (h.d == tomorrow) return "Завтра: " + h.n;
   return "";
 }
 
@@ -711,19 +711,12 @@ void drawNews(const Data& d) {
   text(String(newsIdx % d.news.size() + 1) + "/" + String(d.news.size()), 220, 28, textdatum_t::baseline_right);
   rect(20, 38, 28, 3, C_ACCENT);
 
+  // Headline only, vertically centred between the header and the footer.
   use(fH1, C_FG);
-  auto lines = wrap(n.title, 200, 4);
-  int y = 68;
-  for (auto& l : lines) { text(l, 20, y); y += 25; }
-
-  if (n.summary.length()) {
-    use(fSmall, C_MUTED);
-    int room = (212 - (y + 2)) / 18 + 1;
-    if (room > 0) {
-      y += 2;
-      for (auto& l : wrap(n.summary, 200, room)) { text(l, 20, y); y += 18; }
-    }
-  }
+  auto lines = wrap(n.title, 200, 6);
+  const int lh = 27;
+  int y = 128 - (int)lines.size() * lh / 2 + 18;
+  for (auto& l : lines) { text(l, 20, y); y += lh; }
   use(fSmall, C_MUTED);
   String foot = n.src;
   String a = ago(n.ts);
@@ -740,8 +733,8 @@ void drawBrief(const Data& d) {
   if (timeValid(t)) text(String(t.tm_mday) + " " + MONTHS[t.tm_mon], 220, 28, textdatum_t::baseline_right);
   rect(20, 38, 28, 3, C_ACCENT);
   use(fBody, C_FG);
-  int y = 66;
-  for (auto& l : wrap(d.briefText.length() ? d.briefText : String("Сводка ещё не готова"), 200, 8)) { text(l, 20, y); y += 21; }
+  int y = 64;
+  for (auto& l : wrap(d.briefText.length() ? d.briefText : String("Сводка ещё не готова"), 200, 9)) { text(l, 20, y); y += 19; }
   use(fSmall, C_MUTED);
   text("Claude · AEMET", 20, 232);
 }
@@ -777,17 +770,15 @@ void drawAlert(const Data& d) {
   if (list.size() > 1) text(String(alertIdx % list.size() + 1) + "/" + String(list.size()), 220, 28, textdatum_t::baseline_right);
   uint32_t col = LEVEL_COLOR[a.lvl];
   rect(20, 38, 28, 3, col);
-  glyph(iMid, ICON_ALERT, 32, 66, col);
+  // Headline only: icon, what, level, when.
+  glyph(iBig, ICON_ALERT, 120, 96, col);
   use(fH1, C_FG);
-  auto ph = wrap(a.ph, 168, 1);
-  if (!ph.empty()) text(ph[0], 52, 73);
+  auto ph = wrap(a.ph, 200, 1);
+  if (!ph.empty()) text(ph[0], 120, 162, textdatum_t::baseline_center);
   use(fBody, col);
-  text(LEVEL_NAME[a.lvl], 20, 104);
+  text(LEVEL_NAME[a.lvl], 120, 188, textdatum_t::baseline_center);
   use(fSmall, C_MUTED);
-  text(alertWhen(a), 20, 124);
-  use(fSmall, C_FG);
-  int y = 150;
-  for (auto& l : wrap(a.txt, 200, 5)) { text(l, 20, y); y += 18; }
+  text(alertWhen(a), 120, 212, textdatum_t::baseline_center);
 }
 
 void drawSetup() {
@@ -871,7 +862,7 @@ void sendScreenshot(WebServer& srv, bool setup, bool demo) {
     view.hol.insert(view.hol.begin(), Holiday{isoDay(now + 86400), "День Конституции"});
     if (view.alerts.empty()) {
       Alert a;
-      a.lvl = 2; a.ph = "Волнение на море"; a.txt = "Западный ветер 62–74 км/ч, волны 4–5 м.";
+      a.lvl = 2; a.ph = "Волнение моря"; a.txt = "Западный ветер 62–74 км/ч, волны 4–5 м.";
       a.from = now - 600; a.to = now + 7 * 3600;
       view.alerts.push_back(a);
     }

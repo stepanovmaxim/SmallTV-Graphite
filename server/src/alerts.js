@@ -2,7 +2,7 @@
 const BASE = "https://opendata.aemet.es/opendata/api";
 const LEVEL = { amarillo: 1, naranja: 2, rojo: 3 };
 const PHEN = {
-  CO: "Волнение на море", VI: "Ветер", PR: "Дождь", TO: "Грозы", NE: "Снегопад", AT: "Жара",
+  CO: "Волнение моря", VI: "Ветер", PR: "Дождь", TO: "Грозы", NE: "Снегопад", AT: "Жара",
   BT: "Мороз", NI: "Туман", PO: "Пыль", GA: "Галерна", AV: "Лавины", RI: "Пожароопасность",
 };
 
