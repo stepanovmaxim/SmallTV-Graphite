@@ -40,7 +40,7 @@ String apPassword() {
 // ---------- Graphite palette (RGB888) ----------
 static constexpr uint32_t C_BG = 0x000000;
 static constexpr uint32_t C_FG = 0xF2F2F2;
-static constexpr uint32_t C_MUTED = 0x7A7A7A;
+static constexpr uint32_t C_MUTED = 0x9C9C9C;
 static constexpr uint32_t C_ACCENT = 0xFF8A3D;
 static constexpr uint32_t C_TRACK = 0x222222;
 
@@ -719,7 +719,7 @@ void drawNightClock() {
   char hm[6];
   if (ok) snprintf(hm, sizeof hm, "%02d:%02d", t.tm_hour, t.tm_min); else strcpy(hm, "--:--");
   text(hm, 120, 146, textdatum_t::baseline_center);
-  use(fSmall, 0x5A5A5A);
+  use(fBody, 0x6A6A6A);
   if (ok) text(String(DOW_SHORT[t.tm_wday]) + ", " + String(t.tm_mday) + " " + MONTHS[t.tm_mon], 120, 180, textdatum_t::baseline_center);
   if (wifiStarted && WiFi.status() != WL_CONNECTED) {
     use(iSmall, 0x5A5A5A);
@@ -731,8 +731,8 @@ void drawClock(const Data& d) {
   if (nightMode()) { drawNightClock(); return; }
   tm t;
   bool ok = timeValid(t);
-  use(fSmall, C_MUTED);
-  spaced(ok ? DOW_UP[t.tm_wday] : "", 120, 24, 2);
+  use(fBody, C_MUTED);
+  spaced(ok ? DOW_UP[t.tm_wday] : "", 120, 26, 2);
 
   use(fClock, C_FG);
   char hm[6];
@@ -747,34 +747,37 @@ void drawClock(const Data& d) {
   String info = hol.length() ? hol : d.rainText;
   if (info.length()) {
     uint32_t col = hol.length() ? C_ACCENT : C_FG;
-    use(fSmall, col);
-    auto l = wrap(info, 186, 1);
+    use(fBody, col);
+    int iw = hol.length() ? 0 : 20;
+    auto l = wrap(info, 234 - iw, 1);
     String s = l.empty() ? "" : l[0];
-    int x = 120 - (width(s) + 20) / 2;
-    use(iSmall, hol.length() ? C_ACCENT : C_RAIN);
-    text(hol.length() ? ICON_CONFETTI : ICON_UMBRELLA, x, 157);
-    use(fSmall, col);
-    text(s, x + 20, 157);
+    int x = 120 - (width(s) + iw) / 2;
+    if (iw) {
+      use(iSmall, C_RAIN);
+      text(ICON_UMBRELLA, x, 157);
+    }
+    use(fBody, col);
+    text(s, x + iw, 157);
   }
 
   // Bottom: temperature now (left) and humidity (right).
-  use(fSmall, C_MUTED);
-  text(d.city.length() ? d.city : cfg.city, 20, 180);
-  text("влажность", 220, 180, textdatum_t::baseline_right);
+  use(fBody, C_MUTED);
+  text(d.city.length() ? d.city : cfg.city, 20, 177);
+  text("влажность", 220, 177, textdatum_t::baseline_right);
   if (d.hasWeather) {
     String ic = d.icon == "partly_n" ? "moon" : d.icon;
-    weatherIcon(d.icon, 33, 199, iMid, iSmall, 24);
+    weatherIcon(d.icon, 33, 203, iMid, iSmall, 24);
     use(fMid, C_FG);
-    text(temp(d.t), 52, 214);
+    text(temp(d.t), 52, 218);
     if (d.hum >= 0) {
       use(fMid, C_FG);
       String h = String(d.hum) + "%";
-      text(h, 220, 214, textdatum_t::baseline_right);
-      glyph(iMid, ICON_DROPLET, 220 - width(h) - 16, 199, C_RAIN);
+      text(h, 220, 218, textdatum_t::baseline_right);
+      glyph(iMid, ICON_DROPLET, 220 - width(h) - 16, 203, C_RAIN);
     }
   } else {
     use(fMid, C_MUTED);
-    text("—", 20, 214);
+    text("—", 20, 218);
   }
 
   int lvl = topLevel(d);
@@ -807,7 +810,7 @@ String upper(const String& in) {
 
 // Forecast: today (animated icon, max / min, description, rain) and the next four days.
 void drawWeather(const Data& d) {
-  use(fSmall, C_MUTED);
+  use(fBody, C_MUTED);
   String head = "ПРОГНОЗ · " + upper(d.city.length() ? d.city : cfg.city);
   text(head, 20, 28);
   int lvl = topLevel(d);
@@ -818,7 +821,7 @@ void drawWeather(const Data& d) {
   if (!d.hasWeather) {
     use(fBody, C_FG);
     text("Нет данных о погоде", 20, 110);
-    use(fSmall, C_MUTED);
+    use(fBody, C_MUTED);
     auto l = wrap(d.error.length() ? d.error : String("Жду ответа AEMET"), 200, 3);
     int y = 134;
     for (auto& x : l) { text(x, 20, y); y += 18; }
@@ -826,14 +829,14 @@ void drawWeather(const Data& d) {
   }
   weatherAnim(iconForce.length() ? iconForce : d.todayIcon, 60, 80, animMs());
 
-  use(fSmall, C_MUTED);
-  text("Сегодня", 124, 60);
+  use(fBody, C_MUTED);
+  text("Сегодня", 118, 60);
   use(fMid, C_FG);
   String mx = temp(d.max);
-  text(mx, 122, 100);
-  int x = 122 + width(mx) + 4;
+  text(mx, 116, 100);
+  int x = 116 + width(mx) + 2;
   use(fBody, C_MUTED);
-  text("/ " + temp(d.min), x, 100);
+  text("/" + temp(d.min), x, 100);
 
   use(fBody, C_FG);
   auto desc = wrap(d.todayDesc, 200, 1);
@@ -841,29 +844,29 @@ void drawWeather(const Data& d) {
   if (d.rainText.length()) {
     use(iSmall, C_RAIN);
     text(ICON_UMBRELLA, 20, 164);
-    use(fSmall, C_FG);
+    use(fBody, C_FG);
     text(d.rainText, 40, 164);
   } else if (d.pop >= 0) {
     use(iSmall, C_MUTED);
     text(ICON_DROPLET, 20, 164);
-    use(fSmall, C_MUTED);
-    text("Вероятность осадков " + String(d.pop) + "%", 40, 164);
+    use(fBody, C_MUTED);
+    text("Осадки " + String(d.pop) + "%", 40, 164);
   }
 
   int n = min<int>(4, d.days.size());
   for (int i = 0; i < n; i++) {
     int cx = 20 + 200 * (2 * i + 1) / 8;
-    use(fSmall, C_MUTED);
+    use(fBody, C_MUTED);
     text(d.days[i].d, cx, 190, textdatum_t::baseline_center);
     weatherIcon(d.days[i].icon, cx, 207, iMid, iSmall, 24);
-    use(fSmall, C_FG);
+    use(fBody, C_FG);
     String a = temp(d.days[i].max);
-    use(fSmall, C_MUTED);
-    String b = "/" + temp(d.days[i].min);
+    use(fBody, C_MUTED);
+    String b = "/" + String(d.days[i].min);
     int wa = width(a), wb = width(b);
-    use(fSmall, C_FG);
+    use(fBody, C_FG);
     text(a, cx - (wa + wb) / 2, 233);
-    use(fSmall, C_MUTED);
+    use(fBody, C_MUTED);
     text(b, cx - (wa + wb) / 2 + wa, 233);
   }
 }
@@ -879,7 +882,7 @@ String ago(time_t ts) {
 }
 
 void drawNews(const Data& d) {
-  use(fSmall, C_MUTED);
+  use(fBody, C_MUTED);
   text("ГЛАВНОЕ В МИРЕ", 20, 28);
   if (d.news.empty()) {
     use(fBody, C_FG);
@@ -896,7 +899,7 @@ void drawNews(const Data& d) {
   const int lh = 27;
   int y = 128 - (int)lines.size() * lh / 2 + 18;
   for (auto& l : lines) { text(l, 20, y); y += lh; }
-  use(fSmall, C_MUTED);
+  use(fBody, C_MUTED);
   String foot = n.src;
   String a = ago(n.ts);
   if (a.length()) foot += " · " + a;
@@ -932,16 +935,15 @@ String localBrief(const Data& d) {
 void drawBrief(const Data& d) {
   use(iSmall, C_ACCENT);
   text(ICON_COFFEE, 20, 28);
-  use(fSmall, C_MUTED);
-  text("ДОБРОЕ УТРО", 40, 28);
+  use(fBody, C_MUTED);
+  text("ДОБРОЕ УТРО", 42, 28);
   tm t;
-  if (timeValid(t)) text(String(t.tm_mday) + " " + MONTHS[t.tm_mon], 220, 28, textdatum_t::baseline_right);
   rect(20, 38, 28, 3, C_ACCENT);
   bool claude = claudeBrief(d) && !localBriefForce;
   use(fBody, C_FG);
   int y = 64;
   for (auto& l : wrap(claude ? d.briefText : localBrief(d), 200, 9)) { text(l, 20, y); y += 19; }
-  use(fSmall, C_MUTED);
+  use(fBody, C_MUTED);
   text(claude ? "Claude · AEMET" : "AEMET", 20, 232);
 }
 
@@ -979,7 +981,7 @@ String fmtNum(float v, int dec) {
 }
 
 void drawRates(const Data& d) {
-  use(fSmall, C_MUTED);
+  use(fBody, C_MUTED);
   text("КУРСЫ", 20, 28);
   if (d.ratesAt) {
     tm t;
@@ -997,15 +999,19 @@ void drawRates(const Data& d) {
   for (int i = 0; i < 4; i++) {
     int y = 84 + i * 46;
     bool chg = i == 3 && !isnan(d.btcChg);
-    use(fSmallM, C_MUTED);
-    text(rows[i].name, 20, chg ? y - 10 : y - 3);
+    use(fBody, C_MUTED);
+    text(rows[i].name, 20, chg ? y - 10 : y - 2);
+    int labelEnd = 20 + width(rows[i].name) + 3;
     if (chg) {
-      use(fSmall, d.btcChg >= 0 ? 0x4CD07D : 0xFF5A52);
+      use(fBody, d.btcChg >= 0 ? 0x4CD07D : 0xFF5A52);
       text((d.btcChg >= 0 ? "+" : "") + fmtNum(d.btcChg, 1) + "%", 20, y + 7);
     }
     if (rows[i].v > 0) {
+      String v = fmtNum(rows[i].v, rows[i].dec);
       use(fMid, C_FG);
-      text(fmtNum(rows[i].v, rows[i].dec), 220, y + 4, textdatum_t::baseline_right);
+      if (220 - width(v) < labelEnd) v.replace(" ", "");      // drop the thousands gap first
+      if (220 - width(v) < labelEnd) use(fH1, C_FG);  // e.g. BTC above 100 000
+      text(v, 220, y + 4, textdatum_t::baseline_right);
     } else {
       use(fBody, C_MUTED);
       text("—", 220, y - 6, textdatum_t::baseline_right);
@@ -1018,8 +1024,8 @@ void drawAlert(const Data& d) {
   std::vector<const Alert*> list;
   time_t now = time(nullptr);
   for (auto& a : d.alerts) if (now < 1700000000 || a.to > now) list.push_back(&a);
-  use(fSmall, C_MUTED);
-  text("ПРЕДУПРЕЖДЕНИЕ AEMET", 20, 28);
+  use(fBody, C_MUTED);
+  text("ПРЕДУПРЕЖДЕНИЕ", 20, 28);
   if (list.empty()) {
     use(fBody, C_FG);
     text("Предупреждений нет", 20, 110);
@@ -1036,22 +1042,22 @@ void drawAlert(const Data& d) {
   if (!ph.empty()) text(ph[0], 120, 162, textdatum_t::baseline_center);
   use(fBody, col);
   text(LEVEL_NAME[a.lvl], 120, 188, textdatum_t::baseline_center);
-  use(fSmall, C_MUTED);
+  use(fBody, C_MUTED);
   text(alertWhen(a), 120, 212, textdatum_t::baseline_center);
 }
 
 void drawSetup() {
   use(fH1, C_FG);
   text("Настройка Wi-Fi", 20, 50);
-  use(fSmall, C_MUTED);
+  use(fBody, C_MUTED);
   text("Подключитесь к сети", 20, 82);
   use(fBody, C_FG);
   text(AP_NAME, 20, 103);
-  use(fSmall, C_MUTED);
+  use(fBody, C_MUTED);
   text("Пароль", 20, 132);
   use(fBody, C_ACCENT);
   text(apPassword(), 20, 153);
-  use(fSmall, C_MUTED);
+  use(fBody, C_MUTED);
   text("и откройте в браузере", 20, 184);
   use(fBody, C_FG);
   text("192.168.4.1", 20, 205);
@@ -1063,7 +1069,7 @@ void drawHold() {
   uint32_t held = holdMs();
   if (held < 3000) return;
   rect(0, 176, 240, 64, bgAt(176));
-  use(fSmall, C_FG);
+  use(fBody, C_FG);
   int left = held >= 10000 ? 0 : (10999 - held) / 1000;
   text(left ? "Сброс сети через " + String(left) + " с" : String("Сбрасываю сеть…"), 120, 204, textdatum_t::baseline_center);
   rect(30, 216, 180, 3, C_TRACK);
