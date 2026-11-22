@@ -1,14 +1,14 @@
-// Spanish news from RSS, translated and shortened into Russian with Claude.
-import fs from "node:fs";
+// Top world news from RSS: Claude picks the most important stories and rewrites them in Russian.
 import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 
 export const DEFAULT_FEEDS = [
-  { src: "20minutos", url: "https://www.20minutos.es/rss/" },
-  { src: "El País", url: "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada" },
-  { src: "Europa Press", url: "https://www.europapress.es/rss/rss.aspx?ch=00066" },
-  { src: "Asturias", url: "https://news.google.com/rss/search?q=Gij%C3%B3n+OR+Asturias+when:1d&hl=es&gl=ES&ceid=ES:es" },
+  { src: "BBC", url: "https://feeds.bbci.co.uk/news/world/rss.xml" },
+  { src: "The Guardian", url: "https://www.theguardian.com/world/rss" },
+  { src: "Al Jazeera", url: "https://www.aljazeera.com/xml/rss/all.xml" },
+  { src: "El País", url: "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/section/internacional/portada" },
+  { src: "Google News", url: "https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-GB&gl=GB&ceid=GB:en" },
 ];
 
 const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
@@ -65,49 +65,56 @@ function mix(lists, n, maxAgeH) {
   return out.sort((a, b) => b.ts - a.ts);
 }
 
-const Translation = z.object({
+const Selection = z.object({
   items: z.array(z.object({ id: z.string(), title: z.string(), summary: z.string() })),
 });
 
-const SYSTEM = `Ты редактор новостной ленты для маленького экрана настольных часов (240×240 пикселей).
-Читатель — русскоязычный житель Хихона (Астурия, Испания).
-Для каждой новости на испанском напиши:
-- title: заголовок на естественном русском, до 65 символов, без кавычек-«ёлочек» вокруг всего заголовка;
-- summary: одно короткое предложение с сутью, до 110 символов, не повторяющее заголовок. Если описания нет, перескажи заголовок другими словами.
-Имена и названия — в принятой русской передаче (Хихон, Астурия, Овьедо, Санчес, Фейхоо, PSOE → ИСРП, PP → Народная партия).
-Не добавляй фактов, которых нет в исходном тексте. Верни все id без изменений.`;
+const SYSTEM = `Ты выпускающий редактор мировой новостной ленты для экрана настольных часов (240×240 пикселей).
+Читатель — русскоязычный житель Испании, хочет видеть главные события в мире за последние сутки.
+Тебе дают список свежих новостей из разных изданий (на английском, испанском и других языках).
+1. Выбери до {N} самых важных мировых новостей: крупные политические события, войны и переговоры,
+   катастрофы, экономика с глобальными последствиями, важные научные и технологические события.
+   Пропускай местную рутину, спорт (кроме исключительного), светскую хронику и колонки мнений.
+2. Если несколько изданий пишут об одном событии, оставь одну новость.
+3. Упорядочь по важности, самая важная первой.
+4. Для каждой выбранной новости напиши:
+   - title: заголовок на естественном русском, до 65 символов, без кавычек-«ёлочек» вокруг всего заголовка;
+   - summary: одно короткое предложение с сутью, до 110 символов, не повторяющее заголовок.
+Имена и названия — в принятой русской передаче. Не добавляй фактов, которых нет в исходном тексте.
+Поле id копируй из исходной новости без изменений.`;
 
 export class NewsService {
-  constructor({ apiKey, model, feeds, cacheFile, count = 10, maxAgeH = 24 }) {
+  constructor({ apiKey, model, feeds, count = 10, poolSize = 40, maxAgeH = 18 }) {
     this.client = apiKey ? new Anthropic({ apiKey }) : null;
     this.model = model;
     this.feeds = feeds;
     this.count = count;
+    this.poolSize = poolSize;
     this.maxAgeH = maxAgeH;
-    this.cacheFile = cacheFile;
-    this.cache = {};
-    try { this.cache = JSON.parse(fs.readFileSync(cacheFile, "utf8")); } catch { /* first run */ }
+    this.lastKey = "";
+    this.lastResult = [];
   }
 
-  async translate(items) {
-    const todo = items.filter((x) => !this.cache[x.id]);
-    if (!todo.length || !this.client) return;
-    const input = todo.map((x) => ({ id: x.id, title: x.title, description: x.desc }));
+  async select(pool) {
+    const input = pool.map((x) => ({ id: x.id, source: x.src, title: x.title, description: x.desc }));
     const res = await this.client.messages.parse({
       model: this.model,
       max_tokens: 8000,
-      output_config: { effort: "low", format: zodOutputFormat(Translation) },
-      system: SYSTEM,
+      output_config: { effort: "low", format: zodOutputFormat(Selection) },
+      system: SYSTEM.replace("{N}", String(this.count)),
       messages: [{ role: "user", content: JSON.stringify(input) }],
     });
     if (res.stop_reason === "refusal" || !res.parsed_output) {
-      throw new Error(`translation failed: stop_reason=${res.stop_reason}`);
+      throw new Error(`selection failed: stop_reason=${res.stop_reason}`);
     }
-    const now = Date.now();
-    for (const t of res.parsed_output.items) this.cache[t.id] = { title: t.title, summary: t.summary, at: now };
-    // Forget translations older than three days.
-    for (const [k, v] of Object.entries(this.cache)) if (now - v.at > 3 * 86400e3) delete this.cache[k];
-    fs.writeFileSync(this.cacheFile, JSON.stringify(this.cache));
+    const byId = new Map(pool.map((x) => [x.id, x]));
+    return res.parsed_output.items
+      .filter((t) => byId.has(t.id))
+      .slice(0, this.count)
+      .map((t) => {
+        const src = byId.get(t.id);
+        return { t: t.title, s: t.summary, src: src.src, ts: src.ts, ru: true };
+      });
   }
 
   async get() {
@@ -116,11 +123,20 @@ export class NewsService {
       if (r.status === "rejected") console.warn(`[news] ${this.feeds[i].src}: ${r.reason.message}`);
       return r.status === "fulfilled" ? r.value : [];
     });
-    const items = mix(lists, this.count, this.maxAgeH);
-    try { await this.translate(items); } catch (e) { console.warn(`[news] ${e.message}`); }
-    return items.map((x) => {
-      const t = this.cache[x.id];
-      return { t: t?.title ?? x.title, s: t?.summary ?? "", src: x.src, ts: x.ts, ru: Boolean(t) };
-    });
+    const pool = mix(lists, this.poolSize, this.maxAgeH);
+    const key = pool.map((x) => x.id).sort().join("|");
+    if (key === this.lastKey && this.lastResult.length) return this.lastResult;
+    if (this.client && pool.length) {
+      try {
+        this.lastResult = await this.select(pool);
+        this.lastKey = key;
+        return this.lastResult;
+      } catch (e) {
+        console.warn(`[news] ${e.message}`);
+        if (this.lastResult.length) return this.lastResult;
+      }
+    }
+    // No API key or Claude failed: freshest items, untranslated.
+    return pool.slice(0, this.count).map((x) => ({ t: x.title, s: "", src: x.src, ts: x.ts, ru: false }));
   }
 }

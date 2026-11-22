@@ -454,7 +454,7 @@ String ago(time_t ts) {
 
 void drawNews(const Data& d) {
   use(fSmall, C_MUTED);
-  text("НОВОСТИ ИСПАНИИ", 20, 28);
+  text("ГЛАВНОЕ В МИРЕ", 20, 28);
   if (d.news.empty()) {
     use(fBody, C_FG);
     text("Новостей пока нет", 20, 110);

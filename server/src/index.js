@@ -2,13 +2,10 @@
 //   GET /api/v1/screen?token=...   -> { ts, w: {...}, news: [...] }
 //   GET /health                    -> ok
 import http from "node:http";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { getWeather } from "./aemet.js";
 import { NewsService, DEFAULT_FEEDS } from "./news.js";
 
 const env = process.env;
-const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const cfg = {
   port: Number(env.PORT || 4630),
   host: env.BIND_HOST || "127.0.0.1",
@@ -25,7 +22,6 @@ const news = new NewsService({
   apiKey: env.ANTHROPIC_API_KEY,
   model: env.CLAUDE_MODEL || "claude-haiku-5-5",
   feeds: env.NEWS_FEEDS ? JSON.parse(env.NEWS_FEEDS) : DEFAULT_FEEDS,
-  cacheFile: path.join(ROOT, "translations.json"),
   count: Number(env.NEWS_COUNT || 10),
 });
 
