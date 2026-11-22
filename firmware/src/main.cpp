@@ -56,6 +56,8 @@ struct Settings {
   int briDay = 80, briNight = 8;  // percent
   int nightFrom = 23, nightTo = 7;
   bool nightClock = false;  // at night show only a dim clock
+  bool bgAnim = true;              // animated weather background
+  String bgColor = "#000000";      // base background colour
   int secClock = 20, secWeather = 10, secNews = 10, newsPerCycle = 3;
   int briefFrom = 8, briefTo = 12, secBrief = 15;  // morning brief window (hours) and dwell
   String hostname = "smalltv";
@@ -82,6 +84,8 @@ void loadSettings() {
   cfg.briNight = prefs.getInt("bnight", 8);
   cfg.nightFrom = prefs.getInt("nfrom", 23);
   cfg.nightClock = prefs.getBool("nclk", false);
+  cfg.bgAnim = prefs.getBool("bga", true);
+  cfg.bgColor = prefs.getString("bgc", "#000000");
   cfg.nightTo = prefs.getInt("nto", 7);
   cfg.secClock = prefs.getInt("tclk", 20);
   cfg.secWeather = prefs.getInt("twx", 10);
@@ -123,6 +127,8 @@ void saveSettings() {
   prefs.putInt("bnight", cfg.briNight);
   prefs.putInt("nfrom", cfg.nightFrom);
   prefs.putBool("nclk", cfg.nightClock);
+  prefs.putBool("bga", cfg.bgAnim);
+  prefs.putString("bgc", cfg.bgColor);
   prefs.putInt("nto", cfg.nightTo);
   prefs.putInt("tclk", cfg.secClock);
   prefs.putInt("twx", cfg.secWeather);
@@ -508,10 +514,11 @@ uint32_t mix(uint32_t a, uint32_t b, float t) {
   return ch(16) | ch(8) | ch(0);
 }
 
+uint32_t bgAt(float y);  // background colour at screen row y (animated background)
+
 // Outline sun like the Tabler glyph, with slowly turning, breathing rays.
 void sunAnim(float cx, float cy, float r, uint32_t ms) {
-  dot(cx, cy, r + 0.8f, C_ACCENT);
-  dot(cx, cy, r - 2.4f, C_BG);
+  cv->fillArc(cx - ox, cy - oy, (int)(r - 2.2f), (int)(r + 0.9f), 0, 360, C_ACCENT);
   float rot = ms * 0.012f * DEG_TO_RAD, grow = 1.5f * sinf(ms / 700.f);
   for (int i = 0; i < 8; i++) {
     float a = rot + i * PI / 4, r0 = r + 4.5f, r1 = r * 1.75f + grow;
@@ -527,7 +534,7 @@ void precip(float cx, float y0, uint32_t ms, int cols, float period, bool snow) 
     for (int k = 0; k < 2; k++) {
       float p = frac(ms / period + c * 0.37f + k * 0.5f);
       float y = y0 + p * fall;
-      uint32_t col = mix(snow ? C_FG : C_RAIN, C_BG, p > 0.75f ? (p - 0.75f) * 4 : 0);
+      uint32_t col = mix(snow ? C_FG : C_RAIN, bgAt(y), p > 0.75f ? (p - 0.75f) * 4 : 0);
       if (snow) dot(x + 3 * sinf(ms / 400.f + c + k * 2), y, 2.1f, col);
       else wline(x - p * 4, y, x - p * 4 - 2, y + 6, 1.3f, col);
     }
@@ -593,6 +600,7 @@ bool wifiStarted = false;
 // Test hooks for /screen.bmp: fixed animation phase, forced icon, demo data.
 int32_t animPhase = -1;
 String iconForce;
+String sceneForce;  // /screen.bmp?bg=rain test hook
 
 const char* DOW_UP[] = {"ВОСКРЕСЕНЬЕ", "ПОНЕДЕЛЬНИК", "ВТОРНИК", "СРЕДА", "ЧЕТВЕРГ", "ПЯТНИЦА", "СУББОТА"};
 const char* DOW_SHORT[] = {"вс", "пн", "вт", "ср", "чт", "пт", "сб"};
@@ -961,7 +969,7 @@ uint32_t holdMs();
 void drawHold() {
   uint32_t held = holdMs();
   if (held < 3000) return;
-  rect(0, 176, 240, 64, C_BG);
+  rect(0, 176, 240, 64, bgAt(176));
   use(fSmall, C_FG);
   int left = held >= 10000 ? 0 : (10999 - held) / 1000;
   text(left ? "Сброс сети через " + String(left) + " с" : String("Сбрасываю сеть…"), 120, 204, textdatum_t::baseline_center);
@@ -970,6 +978,122 @@ void drawHold() {
 }
 
 bool showSetup() { return apMode && wifiStarted && (forceAp || WiFi.status() != WL_CONNECTED); }
+
+// ---------- Animated weather background ----------
+// Calm, low-contrast scenes drawn procedurally over the chosen base colour: a tinted sky
+// gradient plus sun glow, stars, drifting clouds, rain, snow or fog bands. Particles are
+// pure functions of time (no state), so any strip or region can be redrawn independently.
+uint32_t bgBase = 0x000000, bgTop = 0x000000;
+bool bgOn = false;  // background animation active for the frame being drawn
+
+uint32_t parseColor(const String& hex) {
+  if (hex.length() == 7 && hex[0] == '#') return strtoul(hex.c_str() + 1, nullptr, 16) & 0xFFFFFF;
+  return 0;
+}
+bool bgActive() { return cfg.bgAnim && !nightMode() && !showSetup(); }
+
+uint32_t bgAt(float y) {
+  if (!bgOn) return nightMode() ? 0 : bgBase;
+  float k = constrain(y / 175.f, 0.f, 1.f);
+  return mix(bgTop, bgBase, k * k * (3 - 2 * k));
+}
+
+uint32_t hash32(uint32_t x) {
+  x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16;
+  return x;
+}
+float rnd(int i, int salt) { return (hash32(i * 7919u + salt * 104729u) & 0xFFFF) / 65535.f; }
+
+String bgScene() {
+  if (sceneForce.length()) return sceneForce;
+  if (!view.hasWeather) return "";
+  return screen == S_WEATHER ? view.todayIcon : view.icon;
+}
+
+uint32_t tintOf(const String& sc) {
+  if (sc == "sun") return 0x3C6A9E;
+  if (sc == "partly") return 0x3A5878;
+  if (sc == "moon" || sc == "partly_n") return 0x16264A;
+  if (sc == "rain") return 0x2A3746;
+  if (sc == "storm") return 0x232736;
+  if (sc == "snow") return 0x46505E;
+  if (sc == "fog") return 0x4A4E54;
+  return 0x3A4048;
+}
+
+void bgCloud(float x, float y, float s, uint32_t c) {
+  dot(x, y, 14 * s, c);
+  dot(x + 17 * s, y - 9 * s, 18 * s, c);
+  dot(x + 37 * s, y - 3 * s, 15 * s, c);
+  dot(x + 51 * s, y + 3 * s, 11 * s, c);
+  cv->fillRect((int)(x - ox), (int)(y - oy), (int)(51 * s), (int)(14 * s), c);
+}
+
+void bgClouds(uint32_t ms, int n, float light) {
+  for (int i = 0; i < n; i++) {
+    float sp = 3.f + 2.5f * i, sc = 0.8f + 0.5f * rnd(i, 6);
+    float y = 22 + i * 27 + 10 * rnd(i, 8);
+    float x = fmodf(rnd(i, 7) * 420 + ms / 1000.f * sp, 420) - 110;
+    bgCloud(x, y, sc, mix(bgAt(y), 0xFFFFFF, light + 0.025f * i));
+  }
+}
+
+void bgGlow(float cx, float cy, float scale, uint32_t ms) {
+  float br = 1 + 0.04f * sinf(ms / 1900.f);
+  for (int i = 0; i < 10; i++) {  // many thin steps read as a smooth glow
+    float r = (92 - 7.5f * i) * scale * br, a = 0.02f + 0.019f * i;
+    dot(cx, cy, r, mix(bgAt(cy), 0xFFC27A, a * (0.8f + 0.2f * scale)));
+  }
+}
+
+void paintBackground(uint32_t ms) {
+  int w = cv->width(), h = cv->height();
+  bgOn = bgActive();
+  if (!bgOn) { cv->fillScreen(nightMode() ? 0 : bgBase); return; }
+  String sc = bgScene();
+  bgTop = mix(bgBase, tintOf(sc), 0.55f);
+  if (sc == "storm") {  // now and then the sky lights up
+    uint32_t p = ms % 7000;
+    float f = p < 120 ? 0.3f : (p > 220 && p < 320) ? 0.18f : 0;
+    bgTop = mix(bgTop, 0xC8D2FF, f);
+  }
+  for (int y = 0; y < h; y++) cv->drawFastHLine(0, y, w, bgAt(y + oy));
+
+  if (sc == "sun") bgGlow(198, 30, 1, ms);
+  if (sc == "partly") { bgGlow(198, 30, 0.7f, ms); bgClouds(ms, 2, 0.11f); }
+  if (sc == "moon" || sc == "partly_n") {
+    for (int i = 0; i < 40; i++) {
+      float y = rnd(i, 2) * 160, x = rnd(i, 1) * 240;
+      float tw = (sinf(ms / (900.f + rnd(i, 3) * 1700.f) + i) + 1) / 2;
+      dot(x, y, 0.7f + 0.7f * rnd(i, 5), mix(bgAt(y), 0xFFFFFF, 0.1f + 0.45f * tw * rnd(i, 4)));
+    }
+    if (sc == "partly_n") bgClouds(ms, 2, 0.08f);
+  }
+  if (sc == "cloud" || sc == "") bgClouds(ms, 4, 0.10f);
+  if (sc == "rain" || sc == "storm") {
+    bgClouds(ms, 3, 0.08f);
+    for (int i = 0; i < 46; i++) {
+      float sp = 0.24f * (0.8f + 0.4f * rnd(i, 10));
+      float y = fmodf(rnd(i, 9) * 270 + ms * sp, 270) - 20, x = rnd(i, 8) * 300 - y * 0.25f;
+      cv->drawLine((int)(x - ox), (int)(y - oy), (int)(x - 3 - ox), (int)(y + 11 - oy), mix(bgAt(y), 0x9CC4F0, 0.22f));
+    }
+  }
+  if (sc == "snow") {
+    for (int i = 0; i < 44; i++) {
+      float y = fmodf(rnd(i, 9) * 260 + ms * 0.022f * (0.6f + 0.8f * rnd(i, 10)), 260) - 10;
+      float x = rnd(i, 8) * 240 + 8 * sinf(ms / 1500.f + i);
+      dot(x, y, 1.1f + rnd(i, 5), mix(bgAt(y), 0xFFFFFF, 0.32f));
+    }
+  }
+  if (sc == "fog") {
+    for (int i = 0; i < 5; i++) {
+      float y = 28 + i * 42, x = -50 + 30 * sinf(ms / 5000.f + i * 1.7f);
+      for (int k = 0; k < 3; k++)  // soft edges: three nested bands
+        cv->fillRoundRect((int)(x + k * 12 - ox), (int)(y + k * 4 - oy), 340 - k * 24, 22 - k * 8, 11 - k * 4,
+                          mix(bgAt(y), 0xFFFFFF, 0.025f + 0.02f * k));
+    }
+  }
+}
 
 void drawScreen(bool setup) {
   if (setup) drawSetup();
@@ -986,16 +1110,20 @@ void refreshView() {
   view = data;
 }
 
-void render() {
-  refreshView();
+uint32_t frameMs = 0;  // last full-frame render time
+void render(bool refresh = true) {
+  uint32_t t0 = millis();
+  if (refresh) refreshView();
   cv = &strip;
   ox = 0;
   bool setup = showSetup();
+  uint32_t ms = animMs();
   for (oy = 0; oy < 240; oy += stripH) {
-    strip.fillScreen(C_BG);
+    paintBackground(ms);
     drawScreen(setup);
     strip.pushSprite(0, oy);
   }
+  frameMs = millis() - t0;
 }
 
 // Redraw only the icon area of the weather screen (everything in it, clipped), ~14 fps.
@@ -1004,7 +1132,7 @@ void renderAnim() {
   cv = &anim;
   ox = AX;
   oy = AY;
-  anim.fillScreen(C_BG);
+  paintBackground(animMs());
   drawScreen(false);
   anim.pushSprite(AX, AY);
   cv = &strip;
@@ -1037,8 +1165,9 @@ void sendScreenshot(WebServer& srv, bool setup, bool demo) {
   srv.send(200, "image/bmp", "");
   srv.sendContent((const char*)hdr, 54);
   std::vector<uint8_t> row(rowBytes);
+  uint32_t ms = animMs();
   for (oy = 0; oy < 240; oy += stripH) {
-    strip.fillScreen(C_BG);
+    paintBackground(ms);
     drawScreen(setup);
     for (int y = 0; y < stripH && oy + y < 240; y++) {
       for (int x = 0; x < 240; x++) {
@@ -1208,7 +1337,8 @@ input{width:100%;box-sizing:border-box;background:#141414;color:#f2f2f2;border:1
 .muted{color:#7a7a7a;font-size:13px}a{color:#ff8a3d}
 button.sec{background:#222;color:#f2f2f2;margin-top:8px}
 button.net{display:block;width:100%;text-align:left;background:#141414;color:#f2f2f2;margin-top:6px;padding:9px}
-.rng{padding:0;accent-color:#ff8a3d}label.chk{color:#f2f2f2;font-size:14px;margin-top:16px}label.chk input{width:auto;margin-right:8px}
+.rng{padding:0;accent-color:#ff8a3d}label.chk{color:#f2f2f2;font-size:14px;margin-top:16px}.sw{display:flex;flex-wrap:wrap;gap:6px}
+.sw button{margin-top:8px;color:#f2f2f2;border:1px solid #444;padding:8px 10px;font-size:13px}label.chk input{width:auto;margin-right:8px}
 .radios label{display:inline-block;color:#f2f2f2;font-size:14px;margin-right:18px}.radios input{width:auto;margin-right:6px}
 </style></head><body>)";
 
@@ -1277,7 +1407,18 @@ void handleRoot() {
   numField(h, "Ночь с, ч", "nfrom", cfg.nightFrom);
   h += "</div><div>";
   numField(h, "до, ч", "nto", cfg.nightTo);
-  h += "</div></div><h2>Wi-Fi</h2>";
+  h += "</div></div><h2>Фон</h2>";
+  h += String("<label class=chk><input type=checkbox name=bga value=1") + (cfg.bgAnim ? " checked" : "") +
+       "> Анимированный фон по погоде: солнце, звёзды, облака, дождь, снег, туман</label>";
+  h += "<label>Цвет фона</label><input type=color name=bgc id=bgc value=\"" + esc(cfg.bgColor) + "\" style=\"height:42px;padding:2px\">"
+       "<div class=sw>";
+  static const char* const SW[][2] = {{"#000000", "Чёрный"}, {"#121417", "Графит"}, {"#0A1322", "Синий"},
+                                       {"#17110B", "Тёплый"}, {"#0B1510", "Зелёный"}, {"#1A0E16", "Сливовый"}};
+  for (auto& c : SW)
+    h += String("<button type=button style=\"background:") + c[0] + "\" onclick=\"document.getElementById('bgc').value='" + c[0] +
+         "'\">" + c[1] + "</button>";
+  h += "</div><p class=muted>Цвет работает и без анимации. Ночью в ночном режиме фон всегда чёрный.</p>";
+  h += "<h2>Wi-Fi</h2>";
   h += "<label>Сеть</label><input name=ssid id=ssid list=nets value=\"" + esc(cfg.ssid) + "\"><datalist id=nets></datalist>"
        "<button type=button class=sec onclick=scan()>Найти сети</button><div id=netlist></div>";
   h += "<label>Пароль (пусто — не менять)</label><input type=password name=pass value=\"\">";
@@ -1361,7 +1502,13 @@ void handleSave() {
   cfg.secBrief = num("tbrief", cfg.secBrief, 3, 3600);
   cfg.briDay = num("bday", cfg.briDay, 1, 100);
   cfg.briNight = num("bnight", cfg.briNight, 1, 100);
-  if (web.hasArg("form")) cfg.nightClock = web.hasArg("nclk");
+  if (web.hasArg("form")) { cfg.nightClock = web.hasArg("nclk"); cfg.bgAnim = web.hasArg("bga"); }
+  {
+    String c = web.arg("bgc");
+    bool hex = c.length() == 7 && c[0] == '#';
+    for (int i = 1; hex && i < 7; i++) hex = isxdigit((unsigned char)c[i]);
+    if (hex) { cfg.bgColor = c; bgBase = parseColor(c); }
+  }
   previewPct = -1;
   cfg.nightFrom = num("nfrom", cfg.nightFrom, 0, 23);
   cfg.nightTo = num("nto", cfg.nightTo, 0, 23);
@@ -1481,11 +1628,13 @@ void webInit() {
     if (web.hasArg("s") && !setup && (s <= 2 || s == 4 || s == 5)) goScreen((Screen)s);
     animPhase = web.hasArg("t") ? web.arg("t").toInt() : -1;
     iconForce = web.arg("icon");
+    sceneForce = web.arg("bg");
     nightFace = web.arg("night") == "1";
     localBriefForce = web.arg("local") == "1";
     sendScreenshot(web, setup, web.arg("demo") == "1");
     animPhase = -1;
     iconForce = "";
+    sceneForce = "";
     nightFace = false;
     localBriefForce = false;
   });
@@ -1500,6 +1649,7 @@ void webInit() {
     doc["otaPending"] = otaPending;
     doc["otaValidated"] = otaValidated;
     doc["uptime"] = millis() / 1000;
+    doc["frameMs"] = frameMs;
     doc["touch"] = touchRead(PIN_TOUCH);
     doc["touchBase"] = touchBase;
     doc["ip"] = WiFi.localIP().toString();
@@ -1626,6 +1776,7 @@ void setup() {
   checkOtaState();
   loadSettings();
   importStockWifi();
+  bgBase = parseColor(cfg.bgColor);
 
   if (!safeMode) {
     tft.init();
@@ -1681,9 +1832,11 @@ void loop() {
     if (touchDown && holdMs() >= 3000) render(); else transition();
   } else if (sec != lastSecond || millis() - lastRender > 1000) {
     lastSecond = sec;
-    lastRender = millis();
+    lastRender = lastAnim = millis();
     applyBrightness();
     render();
+  } else if (bgActive() && !(touchDown && holdMs() >= 3000)) {
+    if (millis() - lastAnim >= 110) { lastAnim = millis(); render(false); }
   } else if (millis() - lastAnim >= 70) {
     lastAnim = millis();
     renderAnim();
