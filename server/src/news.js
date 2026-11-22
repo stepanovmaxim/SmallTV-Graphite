@@ -5,7 +5,7 @@ import { z } from "zod";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 
 export const DEFAULT_FEEDS = [
-  { src: "RTVE", url: "https://api2.rtve.es/rss/temas_noticias.xml" },
+  { src: "20minutos", url: "https://www.20minutos.es/rss/" },
   { src: "El País", url: "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada" },
   { src: "Europa Press", url: "https://www.europapress.es/rss/rss.aspx?ch=00066" },
   { src: "Asturias", url: "https://news.google.com/rss/search?q=Gij%C3%B3n+OR+Asturias+when:1d&hl=es&gl=ES&ceid=ES:es" },
@@ -72,8 +72,8 @@ const Translation = z.object({
 const SYSTEM = `Ты редактор новостной ленты для маленького экрана настольных часов (240×240 пикселей).
 Читатель — русскоязычный житель Хихона (Астурия, Испания).
 Для каждой новости на испанском напиши:
-- title: заголовок на естественном русском, до 80 символов, без кавычек-«ёлочек» вокруг всего заголовка;
-- summary: одно короткое предложение с сутью, до 130 символов. Если описания нет, перескажи заголовок другими словами.
+- title: заголовок на естественном русском, до 65 символов, без кавычек-«ёлочек» вокруг всего заголовка;
+- summary: одно короткое предложение с сутью, до 110 символов, не повторяющее заголовок. Если описания нет, перескажи заголовок другими словами.
 Имена и названия — в принятой русской передаче (Хихон, Астурия, Овьедо, Санчес, Фейхоо, PSOE → ИСРП, PP → Народная партия).
 Не добавляй фактов, которых нет в исходном тексте. Верни все id без изменений.`;
 

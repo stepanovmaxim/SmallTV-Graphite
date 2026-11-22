@@ -393,7 +393,7 @@ void drawClock(const Data& d) {
 
 void drawWeather(const Data& d) {
   use(fSmall, C_MUTED);
-  String head = d.city;
+  String head = d.city.length() ? d.city : String("Погода");
   head.toUpperCase();
   text(head + " · AEMET", 20, 30);
   if (!d.hasWeather) {
