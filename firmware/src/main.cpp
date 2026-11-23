@@ -57,7 +57,12 @@ struct Settings {
   bool bgAnim = true;              // animated weather background
   String bgColor = "#000000";      // base background colour
   int secClock = 20, secWeather = 10, secNews = 10, newsPerCycle = 3;
-  bool showRates = true;
+  bool showRates = true;           // derived from `order`: is the rates screen on
+  // Rotation order, one letter per screen: C clock, W weather, A warnings, N news, R rates.
+  // Upper case = shown, lower case = switched off (keeps its place in the list).
+  String order = "CWANR";
+  int secAlert = 10;
+  String tz = TZ_SPAIN;  // POSIX TZ string
   int secRates = 10;
   uint32_t newsMask = 3;           // bits = FEEDS[] in sources.inc (DW + BBC)
   String ownFeedName, ownFeedUrl;  // optional extra RSS feed
@@ -68,6 +73,29 @@ struct Settings {
 } cfg;
 bool forceAp = false;  // set by the 10 s touch reset: boot straight into the setup hotspot
 Preferences prefs;
+
+// Keep only known screen letters, once each; add missing ones switched off; the clock is always on.
+String sanitizeOrder(const String& in) {
+  String out;
+  for (char c : in) {
+    char u = toupper(c);
+    if (!strchr("CWANR", u)) continue;
+    bool seen = false;
+    for (char o : out) if (toupper(o) == u) seen = true;
+    if (!seen) out += u == 'C' ? 'C' : c;
+  }
+  for (char u : String("CWANR")) {
+    bool seen = false;
+    for (char o : out) if (toupper(o) == u) seen = true;
+    if (!seen) out += u == 'C' ? 'C' : (char)tolower(u);
+  }
+  return out;
+}
+
+void applyTz() {
+  setenv("TZ", cfg.tz.c_str(), 1);
+  tzset();
+}
 
 void loadSettings() {
   prefs.begin("graphite", true);
@@ -92,6 +120,10 @@ void loadSettings() {
   cfg.secNews = prefs.getInt("tnews", 10);
   cfg.newsPerCycle = prefs.getInt("nnews", 3);
   cfg.showRates = prefs.getBool("rts", true);
+  cfg.order = sanitizeOrder(prefs.getString("ord", cfg.showRates ? "CWANR" : "CWANr"));
+  cfg.showRates = cfg.order.indexOf('R') >= 0;
+  cfg.secAlert = prefs.getInt("tal", prefs.getInt("twx", 10));
+  cfg.tz = prefs.getString("tz", TZ_SPAIN);
   cfg.secRates = prefs.getInt("trts", 10);
   cfg.newsMask = prefs.getUInt("nsrc", 3);
   cfg.ownFeedName = prefs.getString("nname", "");
@@ -139,6 +171,9 @@ void saveSettings() {
   prefs.putInt("nnews", cfg.newsPerCycle);
   prefs.remove("bfrom");  // the morning brief is gone
   prefs.putBool("rts", cfg.showRates);
+  prefs.putString("ord", cfg.order);
+  prefs.putInt("tal", cfg.secAlert);
+  prefs.putString("tz", cfg.tz);
   prefs.putInt("trts", cfg.secRates);
   prefs.putUInt("nsrc", cfg.newsMask);
   prefs.putString("nname", cfg.ownFeedName);
@@ -1206,7 +1241,18 @@ void sendScreenshot(WebServer& srv, bool setup, bool demo) {
   }
 }
 
-// Rotation: clock -> weather -> [warnings] -> news x N -> clock.
+// Rotation follows cfg.order; warnings, news and rates are skipped when there is nothing to show.
+Screen screenOf(char c) {
+  switch (toupper(c)) {
+    case 'W': return S_WEATHER;
+    case 'A': return S_ALERT;
+    case 'N': return S_NEWS;
+    case 'R': return S_RATES;
+    default: return S_CLOCK;
+  }
+}
+char letterOf(Screen s) { return s == S_WEATHER ? 'W' : s == S_ALERT ? 'A' : s == S_NEWS ? 'N' : s == S_RATES ? 'R' : 'C'; }
+
 void nextScreen() {
   {
     std::lock_guard<std::mutex> lock(dataMutex);
@@ -1214,28 +1260,34 @@ void nextScreen() {
   }
   bool hasNews = !view.news.empty();
   int nAlerts = activeAlerts(view);
-  Screen afterNews = cfg.showRates && (view.eurUsd > 0 || view.btcUsd > 0) ? S_RATES : S_CLOCK;
-  switch (screen) {
-    case S_CLOCK:
-      screen = S_WEATHER;
-      break;
-    case S_WEATHER:
-      if (nAlerts) { screen = S_ALERT; alertIdx = 0; break; }
-      // fall through
-    case S_ALERT:
-      if (screen == S_ALERT && ++alertIdx < nAlerts) break;
-      if (hasNews && cfg.newsPerCycle > 0) { screen = S_NEWS; newsShownThisCycle = 1; } else screen = afterNews;
-      break;
-    case S_RATES:
-    case S_INFO:
-      screen = S_CLOCK;
-      break;
-    default:
-      newsIdx++;
-      if (++newsShownThisCycle > cfg.newsPerCycle || !hasNews) screen = afterNews;
+  bool ratesOk = view.eurUsd > 0 || view.btcUsd > 0;
+  auto stamp = [] { screenSince = millis(); screenGen++; };
+  // Screens with several pages first.
+  if (screen == S_ALERT && ++alertIdx < nAlerts) { stamp(); return; }
+  if (screen == S_NEWS) {
+    newsIdx++;
+    if (hasNews && ++newsShownThisCycle <= cfg.newsPerCycle) { stamp(); return; }
   }
-  screenSince = millis();
-  screenGen++;
+  if (screen == S_INFO) { screen = S_CLOCK; stamp(); return; }
+  String up = cfg.order;
+  up.toUpperCase();
+  int i = max(0, up.indexOf(letterOf(screen)));
+  int n = cfg.order.length();
+  Screen next = S_CLOCK;
+  for (int k = 1; k <= n; k++) {
+    char c = cfg.order[(i + k) % n];
+    if (!isupper((unsigned char)c)) continue;  // switched off
+    Screen s2 = screenOf(c);
+    if (s2 == S_ALERT && !nAlerts) continue;
+    if (s2 == S_NEWS && (!hasNews || cfg.newsPerCycle <= 0)) continue;
+    if (s2 == S_RATES && !ratesOk) continue;
+    next = s2;
+    break;
+  }
+  screen = next;
+  if (screen == S_ALERT) alertIdx = 0;
+  if (screen == S_NEWS) newsShownThisCycle = 1;
+  stamp();
 }
 
 void rotate() {
@@ -1248,7 +1300,7 @@ void rotate() {
     return;
   }
   int sec = screen == S_CLOCK ? cfg.secClock : screen == S_WEATHER ? cfg.secWeather
-          : screen == S_ALERT ? cfg.secWeather
+          : screen == S_ALERT ? cfg.secAlert
           : screen == S_RATES ? cfg.secRates : cfg.secNews;
   if (millis() - screenSince >= 1000UL * sec) nextScreen();
 }
@@ -1356,6 +1408,8 @@ button.sec{background:#222;color:#f2f2f2;margin-top:8px}
 button.net{display:block;width:100%;text-align:left;background:#141414;color:#f2f2f2;margin-top:6px;padding:9px}
 .rng{padding:0;accent-color:#ff8a3d}label.chk{color:#f2f2f2;font-size:14px;margin-top:16px}.sw{display:flex;flex-wrap:wrap;gap:6px}
 .sw button{margin-top:8px;color:#f2f2f2;border:1px solid #444;padding:8px 10px;font-size:13px}label.chk input{width:auto;margin-right:8px}
+.sr{display:flex;align-items:center;gap:6px;margin-top:6px}.sr label.chk{flex:1;margin:0}
+.sr input[type=number]{width:64px}.sr button{margin:0;padding:7px 11px;background:#222;color:#f2f2f2}
 .radios label{display:inline-block;color:#f2f2f2;font-size:14px;margin-right:18px}.radios input{width:auto;margin-right:6px}
 .feeds{display:grid;grid-template-columns:1fr 1fr;column-gap:10px}.feeds label.chk{margin-top:8px}
 .grp{grid-column:1/-1;color:#9a9a9a;font-size:13px;margin-top:14px}
@@ -1378,7 +1432,7 @@ void handleRoot() {
     if (data.error.length()) h += " · ошибка: " + esc(data.error);
   }
   if (otaPending) h += "<br>Новая прошивка ещё не подтверждена: при сбое вернётся предыдущая.";
-  h += "</p><form method=post action=/save>";
+  h += "</p><form method=post action=/save onsubmit=so()>";
   h += "<input type=hidden name=form value=1>";
   h += "<h2>Погода AEMET</h2>";
   h += String("<label>Ключ API AEMET (") + (cfg.aemetKey.length() ? "задан, " : "") +
@@ -1417,18 +1471,55 @@ void handleRoot() {
     std::lock_guard<std::mutex> lock(dataMutex);
     if (data.news.size()) h += "<p class=muted>Сейчас загружено заголовков: " + String(data.news.size()) + ".</p>";
   }
-  h += "<h2>Экраны, секунд</h2><div class=row><div>";
-  numField(h, "Часы", "tclk", cfg.secClock);
-  h += "</div><div>";
-  numField(h, "Погода", "twx", cfg.secWeather);
-  h += "</div><div>";
-  numField(h, "Новость", "tnews", cfg.secNews);
-  h += "</div><div>";
+  h += "<h2>Экраны</h2><p class=muted>Порядок показа (стрелками), включение и секунды на экране. "
+       "Предупреждения, новости и курсы пропускаются, если показывать нечего.</p><div id=ord>";
+  for (char c : cfg.order) {
+    char u = toupper(c);
+    const char* name = u == 'C' ? "Часы" : u == 'W' ? "Прогноз погоды" : u == 'A' ? "Предупреждения AEMET"
+                     : u == 'N' ? "Новости, на заголовок" : "Курсы валют и BTC";
+    const char* field = u == 'C' ? "tclk" : u == 'W' ? "twx" : u == 'A' ? "tal" : u == 'N' ? "tnews" : "trts";
+    int sec = u == 'C' ? cfg.secClock : u == 'W' ? cfg.secWeather : u == 'A' ? cfg.secAlert : u == 'N' ? cfg.secNews : cfg.secRates;
+    h += String("<div class=sr data-k=") + u + "><label class=chk><input type=checkbox class=en" + (isupper((unsigned char)c) ? " checked" : "") +
+         (u == 'C' ? " disabled" : "") + "> " + name + "</label><input type=number name=" + field + " value=" + sec +
+         " min=3 max=3600 title=\"секунд\"><button type=button onclick=mv(this,-1)>↑</button><button type=button onclick=mv(this,1)>↓</button></div>";
+  }
+  h += "</div><input type=hidden name=ord id=ordv value=\"" + cfg.order + "\"><div class=row><div>";
   numField(h, "Новостей за круг", "nnews", cfg.newsPerCycle);
-  h += "</div><div>";
-  numField(h, "Курсы", "trts", cfg.secRates);
-  h += String("</div></div><label class=chk><input type=checkbox name=rts value=1") + (cfg.showRates ? " checked" : "") +
-       "> Экран курсов: EUR/USD, EUR/RUB, USD/RUB, BTC/USD</label>";
+  h += "</div><div></div></div>";
+  h += "<h2>Время</h2>";
+  {
+    tm t;
+    char now[48] = "время ещё не получено";
+    if (timeValid(t)) strftime(now, sizeof now, "%H:%M, %d.%m.%Y", &t);
+    h += String("<p class=muted>Сейчас на часах: ") + now + "</p>";
+  }
+  static const char* const TZS[][2] = {
+    {"Испания, Франция, Германия, Италия (CET)", "CET-1CEST,M3.5.0,M10.5.0/3"},
+    {"Канары, Португалия, Великобритания (WET)", "WET0WEST,M3.5.0/1,M10.5.0"},
+    {"Украина, Латвия, Литва, Эстония, Финляндия (EET)", "EET-2EEST,M3.5.0/3,M10.5.0/4"},
+    {"Калининград (UTC+2)", "<+02>-2"},
+    {"Москва, Минск, Стамбул (UTC+3)", "<+03>-3"},
+    {"Самара, Баку, Тбилиси, Ереван (UTC+4)", "<+04>-4"},
+    {"Екатеринбург, Ташкент, Алматы (UTC+5)", "<+05>-5"},
+    {"Омск (UTC+6)", "<+06>-6"},
+    {"Новосибирск, Красноярск (UTC+7)", "<+07>-7"},
+    {"Иркутск (UTC+8)", "<+08>-8"},
+    {"Якутск (UTC+9)", "<+09>-9"},
+    {"Владивосток (UTC+10)", "<+10>-10"},
+    {"Магадан (UTC+11)", "<+11>-11"},
+    {"Камчатка (UTC+12)", "<+12>-12"},
+    {"UTC", "UTC0"},
+  };
+  bool known = false;
+  h += "<label>Часовой пояс</label><select name=tzs>";
+  for (auto& z : TZS) {
+    bool sel = cfg.tz == z[1];
+    known |= sel;
+    h += String("<option value=\"") + esc(z[1]) + "\"" + (sel ? " selected" : "") + ">" + z[0] + "</option>";
+  }
+  h += "</select>";
+  field(h, "Своя строка POSIX TZ (необязательно, важнее списка)", "tzc", known ? String() : cfg.tz);
+  h += "<p class=muted>Переход на летнее время в поясах CET, WET и EET учитывается сам.</p>";
   h += "<h2>Яркость</h2>";
   auto slider = [&](const char* label, const char* name, int v, int lo) {
     h += String("<label>") + label + ": <b id=v_" + name + ">" + v + "</b>%</label><input type=range class=rng name=" + name +
@@ -1477,7 +1568,12 @@ void handleRoot() {
   h += "<h2>Прошивка</h2><form method=post action=/update enctype=multipart/form-data>"
        "<input type=file name=fw accept=.bin><button>Обновить</button></form>"
        "<p class=muted><a href=/reboot>Перезагрузить</a></p>"
-       "<script>let bt;function bri(e){document.getElementById('v_'+e.name).textContent=e.value;"
+       "<script>function mv(b,d){const r=b.parentNode,p=r.parentNode;"
+       "if(d<0&&r.previousElementSibling)p.insertBefore(r,r.previousElementSibling);"
+       "else if(d>0&&r.nextElementSibling)p.insertBefore(r.nextElementSibling,r)}"
+       "function so(){let s='';document.querySelectorAll('#ord .sr').forEach(r=>{const k=r.dataset.k;"
+       "s+=r.querySelector('.en').checked?k:k.toLowerCase()});document.getElementById('ordv').value=s}"
+       "let bt;function bri(e){document.getElementById('v_'+e.name).textContent=e.value;"
        "clearTimeout(bt);bt=setTimeout(()=>fetch('/bri?v='+e.value),120)}"
        "function toggleIp(){document.getElementById('st').style.display="
        "document.querySelector('input[name=ipm]:checked').value=='static'?'block':'none'}toggleIp();"
@@ -1544,10 +1640,21 @@ void handleSave() {
   cfg.secNews = num("tnews", cfg.secNews, 3, 3600);
   cfg.newsPerCycle = num("nnews", cfg.newsPerCycle, 0, 20);
   cfg.secRates = num("trts", cfg.secRates, 3, 3600);
+  cfg.secAlert = num("tal", cfg.secAlert, 3, 3600);
+  if (web.hasArg("ord")) {
+    cfg.order = sanitizeOrder(web.arg("ord"));
+    cfg.showRates = cfg.order.indexOf('R') >= 0;
+  }
+  if (web.hasArg("tzs") || web.hasArg("tzc")) {
+    String z = web.arg("tzc");
+    z.trim();
+    if (!z.length()) z = web.arg("tzs");
+    if (z.length() && z.length() < 64) { cfg.tz = z; applyTz(); }
+  }
   cfg.newsEvery = num("nint", cfg.newsEvery, 5, 24 * 60);
   cfg.briDay = num("bday", cfg.briDay, 1, 100);
   cfg.briNight = num("bnight", cfg.briNight, 1, 100);
-  if (web.hasArg("form")) { cfg.nightClock = web.hasArg("nclk"); cfg.bgAnim = web.hasArg("bga"); cfg.showRates = web.hasArg("rts"); }
+  if (web.hasArg("form")) { cfg.nightClock = web.hasArg("nclk"); cfg.bgAnim = web.hasArg("bga"); }
   {
     String c = web.arg("bgc");
     bool hex = c.length() == 7 && c[0] == '#';
@@ -1822,7 +1929,7 @@ void setup() {
   }
   feedWdt();
   wifiInit();
-  configTzTime(TZ_SPAIN, "pool.ntp.org", "time.google.com");
+  configTzTime(cfg.tz.c_str(), "pool.ntp.org", "time.google.com");
   webInit();
   if (!safeMode) {
     touchInit();
