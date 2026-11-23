@@ -57,7 +57,6 @@ struct Settings {
   bool bgAnim = true;              // animated weather background
   String bgColor = "#000000";      // base background colour
   int secClock = 20, secWeather = 10, secNews = 10, newsPerCycle = 3;
-  int briefFrom = 8, briefTo = 12, secBrief = 15;  // morning brief window (hours) and dwell
   bool showRates = true;
   int secRates = 10;
   uint32_t newsMask = 3;           // bits = FEEDS[] in sources.inc (DW + BBC)
@@ -92,15 +91,12 @@ void loadSettings() {
   cfg.secWeather = prefs.getInt("twx", 10);
   cfg.secNews = prefs.getInt("tnews", 10);
   cfg.newsPerCycle = prefs.getInt("nnews", 3);
-  cfg.briefFrom = prefs.getInt("bfrom", 8);
   cfg.showRates = prefs.getBool("rts", true);
   cfg.secRates = prefs.getInt("trts", 10);
   cfg.newsMask = prefs.getUInt("nsrc", 3);
   cfg.ownFeedName = prefs.getString("nname", "");
   cfg.ownFeedUrl = prefs.getString("nurl", "");
   cfg.newsEvery = prefs.getInt("nint", 30);
-  cfg.briefTo = prefs.getInt("bto", 12);
-  cfg.secBrief = prefs.getInt("tbrief", 15);
   cfg.hostname = prefs.getString("host", "smalltv");
   cfg.staticIp = prefs.getBool("sip", false);
   cfg.ip = prefs.getString("ip", "");
@@ -141,15 +137,15 @@ void saveSettings() {
   prefs.putInt("twx", cfg.secWeather);
   prefs.putInt("tnews", cfg.secNews);
   prefs.putInt("nnews", cfg.newsPerCycle);
-  prefs.putInt("bfrom", cfg.briefFrom);
+  prefs.remove("bfrom");  // the morning brief is gone
   prefs.putBool("rts", cfg.showRates);
   prefs.putInt("trts", cfg.secRates);
   prefs.putUInt("nsrc", cfg.newsMask);
   prefs.putString("nname", cfg.ownFeedName);
   prefs.putString("nurl", cfg.ownFeedUrl);
   prefs.putInt("nint", cfg.newsEvery);
-  prefs.putInt("bto", cfg.briefTo);
-  prefs.putInt("tbrief", cfg.secBrief);
+  prefs.remove("bto");
+  prefs.remove("tbrief");
   prefs.putString("host", cfg.hostname);
   prefs.putBool("sip", cfg.staticIp);
   prefs.putString("ip", cfg.ip);
@@ -584,7 +580,7 @@ void weatherAnim(const String& name, int cx, int cy, uint32_t ms) {
 }
 
 // ---------- Screens ----------
-enum Screen { S_CLOCK = 0, S_WEATHER = 1, S_NEWS = 2, S_BRIEF = 4, S_ALERT = 5, S_RATES = 6, S_INFO = 7 };
+enum Screen { S_CLOCK = 0, S_WEATHER = 1, S_NEWS = 2, S_ALERT = 5, S_RATES = 6, S_INFO = 7 };
 Screen screen = S_CLOCK;
 uint32_t screenSince = 0, screenGen = 0;  // screenGen changes on every screen switch
 void goScreen(Screen s) { screen = s; screenSince = millis(); screenGen++; }
@@ -650,13 +646,6 @@ int topLevel(const Data& d) {
   int lvl = 0;
   for (auto& a : d.alerts) if (now < 1700000000 || a.to > now) lvl = max(lvl, a.lvl);
   return lvl;
-}
-
-// The morning screen is built from local data, so it needs the weather.
-bool briefToday(const Data& d) { return d.hasWeather; }
-bool briefWindow() {
-  tm t;
-  return timeValid(t) && t.tm_hour >= cfg.briefFrom && t.tm_hour < cfg.briefTo;
 }
 
 // Night face: only the time and the date, in grey, nothing that moves except the minutes.
@@ -852,46 +841,6 @@ void drawNews(const Data& d) {
   String a = ago(n.ts);
   if (a.length()) foot += " · " + a;
   text(foot, 20, 230);
-}
-
-String lowerFirst(String s) {
-  if (s.length() >= 2) {
-    uint8_t a = s[0], b = s[1];
-    if (a == 0xD0 && b >= 0x90 && b <= 0x9F) s.setCharAt(1, b + 0x20);
-    else if (a == 0xD0 && b >= 0xA0 && b <= 0xAF) { s.setCharAt(0, 0xD1); s.setCharAt(1, b - 0x20); }
-  }
-  if (s.length() && s[0] >= 'A' && s[0] <= 'Z') s.setCharAt(0, s[0] + 32);
-  return s;
-}
-
-String alertWhen(const Alert& a);
-// Morning brief from local data when the backend has none.
-String localBrief(const Data& d) {
-  static const char* LEVEL_ADJ[] = {"", "Жёлтое", "Оранжевое", "Красное"};
-  String s = "От " + temp(d.min) + " до " + temp(d.max);
-  if (d.todayDesc.length()) s += ", " + lowerFirst(d.todayDesc);
-  s += ". " + (d.rainText.length() ? d.rainText : String("Дождя не ожидается")) + ".";
-  time_t now = time(nullptr);
-  for (auto& a : d.alerts)
-    if (a.to > now) { s += " " + String(LEVEL_ADJ[a.lvl]) + " предупреждение: " + lowerFirst(a.ph) + " " + alertWhen(a) + "."; break; }
-  String hol = holidayLine(d);
-  if (hol.length()) s += " " + hol + ".";
-  if (!d.news.empty()) s += " В мире: " + d.news[0].title;
-  return s;
-}
-
-void drawBrief(const Data& d) {
-  use(iSmall, C_ACCENT);
-  text(ICON_COFFEE, 20, 28);
-  use(fBody, C_MUTED);
-  text("ДОБРОЕ УТРО", 42, 28);
-  tm t;
-  rect(20, 38, 28, 3, C_ACCENT);
-  use(fBody, C_FG);
-  int y = 64;
-  for (auto& l : wrap(localBrief(d), 200, 9)) { text(l, 20, y); y += 19; }
-  use(fBody, C_MUTED);
-  text("AEMET", 20, 232);
 }
 
 // "до 18:00" for a running warning, "с 22:00 сб до 06:00 вс" for an upcoming one.
@@ -1176,7 +1125,6 @@ void drawScreen(bool setup) {
   if (setup) drawSetup();
   else if (screen == S_CLOCK) drawClock(view);
   else if (screen == S_WEATHER) drawWeather(view);
-  else if (screen == S_BRIEF) drawBrief(view);
   else if (screen == S_ALERT) drawAlert(view);
   else if (screen == S_RATES) drawRates(view);
   else if (screen == S_INFO) drawInfo();
@@ -1258,7 +1206,7 @@ void sendScreenshot(WebServer& srv, bool setup, bool demo) {
   }
 }
 
-// Rotation: clock -> [morning brief] -> weather -> [warnings] -> news x N -> clock.
+// Rotation: clock -> weather -> [warnings] -> news x N -> clock.
 void nextScreen() {
   {
     std::lock_guard<std::mutex> lock(dataMutex);
@@ -1269,9 +1217,6 @@ void nextScreen() {
   Screen afterNews = cfg.showRates && (view.eurUsd > 0 || view.btcUsd > 0) ? S_RATES : S_CLOCK;
   switch (screen) {
     case S_CLOCK:
-      screen = briefWindow() && briefToday(view) ? S_BRIEF : S_WEATHER;
-      break;
-    case S_BRIEF:
       screen = S_WEATHER;
       break;
     case S_WEATHER:
@@ -1303,7 +1248,7 @@ void rotate() {
     return;
   }
   int sec = screen == S_CLOCK ? cfg.secClock : screen == S_WEATHER ? cfg.secWeather
-          : screen == S_BRIEF ? cfg.secBrief : screen == S_ALERT ? cfg.secWeather
+          : screen == S_ALERT ? cfg.secWeather
           : screen == S_RATES ? cfg.secRates : cfg.secNews;
   if (millis() - screenSince >= 1000UL * sec) nextScreen();
 }
@@ -1484,13 +1429,7 @@ void handleRoot() {
   numField(h, "Курсы", "trts", cfg.secRates);
   h += String("</div></div><label class=chk><input type=checkbox name=rts value=1") + (cfg.showRates ? " checked" : "") +
        "> Экран курсов: EUR/USD, EUR/RUB, USD/RUB, BTC/USD</label>";
-  h += "<h2>Утренняя сводка</h2><div class=row><div>";
-  numField(h, "Показывать с, ч", "bfrom", cfg.briefFrom);
-  h += "</div><div>";
-  numField(h, "до, ч", "bto", cfg.briefTo);
-  h += "</div><div>";
-  numField(h, "Секунд на экране", "tbrief", cfg.secBrief);
-  h += "</div></div><h2>Яркость</h2>";
+  h += "<h2>Яркость</h2>";
   auto slider = [&](const char* label, const char* name, int v, int lo) {
     h += String("<label>") + label + ": <b id=v_" + name + ">" + v + "</b>%</label><input type=range class=rng name=" + name +
          " min=" + lo + " max=100 value=" + v + " oninput=bri(this)>";
@@ -1606,9 +1545,6 @@ void handleSave() {
   cfg.newsPerCycle = num("nnews", cfg.newsPerCycle, 0, 20);
   cfg.secRates = num("trts", cfg.secRates, 3, 3600);
   cfg.newsEvery = num("nint", cfg.newsEvery, 5, 24 * 60);
-  cfg.briefFrom = num("bfrom", cfg.briefFrom, 0, 23);
-  cfg.briefTo = num("bto", cfg.briefTo, 1, 24);
-  cfg.secBrief = num("tbrief", cfg.secBrief, 3, 3600);
   cfg.briDay = num("bday", cfg.briDay, 1, 100);
   cfg.briNight = num("bnight", cfg.briNight, 1, 100);
   if (web.hasArg("form")) { cfg.nightClock = web.hasArg("nclk"); cfg.bgAnim = web.hasArg("bga"); cfg.showRates = web.hasArg("rts"); }
@@ -1732,11 +1668,11 @@ void webInit() {
   });
   web.on("/screen.bmp", HTTP_GET, [] {
     if (safeMode) { web.send(503, "text/plain", "safe mode"); return; }
-    // s: 0 clock, 1 weather, 2 news, 3 setup, 4 brief, 5 warnings; t: animation phase (ms);
-    // icon: force a weather icon; demo=1: add sample rain, holiday, warning and brief.
+    // s: 0 clock, 1 weather, 2 news, 3 setup, 5 warnings, 6 rates, 7 connection; t: animation phase (ms);
+    // icon: force a weather icon; demo=1: add sample rain, holiday and warning.
     int s = web.arg("s").toInt();
     bool setup = web.arg("s") == "3";
-    if (web.hasArg("s") && !setup && (s <= 2 || (s >= 4 && s <= 7))) goScreen((Screen)s);
+    if (web.hasArg("s") && !setup && (s <= 2 || (s >= 5 && s <= 7))) goScreen((Screen)s);
     animPhase = web.hasArg("t") ? web.arg("t").toInt() : -1;
     iconForce = web.arg("icon");
     sceneForce = web.arg("bg");
@@ -1855,27 +1791,8 @@ void wifiService() {
 
 // ---------- Main ----------
 uint32_t lastRender = 0, lastAnim = 0, bootAt = 0;
-int lastSecond = -1, briefShownDay = -1;
+int lastSecond = -1;
 uint32_t lastGen = 0;
-
-// Morning brief: poll for it around its start time, jump to it once a day when it arrives.
-void briefService() {
-  tm t;
-  if (!timeValid(t)) return;
-  int m = t.tm_hour * 60 + t.tm_min;
-  bool near = m >= cfg.briefFrom * 60 - 2 && t.tm_hour < cfg.briefTo;
-  if (!near) return;
-  bool have;
-  {
-    std::lock_guard<std::mutex> lock(dataMutex);
-    have = briefToday(data);
-  }
-  if (!have) return;
-  if (briefWindow() && briefShownDay != t.tm_yday && !showSetup() && !touchDown && !nightMode()) {
-    briefShownDay = t.tm_yday;
-    goScreen(S_BRIEF);
-  }
-}
 
 void setup() {
   esp_task_wdt_init(WDT_TIMEOUT_S, true);
@@ -1931,7 +1848,6 @@ void loop() {
 
   touchPoll();
   rotate();
-  briefService();
   tm t;
   int sec = timeValid(t) ? t.tm_sec : (millis() / 1000) % 60;
   if (screenGen != lastGen) {
