@@ -13,7 +13,10 @@ OUT = os.path.join(HERE, "..", "firmware", "include", "fonts_gen.h")
 
 ASCII = "".join(chr(c) for c in range(32, 127))
 CYR = "".join(chr(c) for c in range(0x410, 0x450)) + "Ёё"
-EXTRA = "°·«»—–…№’“”€áéíóúñüÁÉÍÓÚÑÜ¿¡çàèòï"
+LATIN = "".join(chr(c) for c in range(0xC0, 0x100))  # Western European: ä ö ü ß á ñ ç ...
+LATIN += "ĂăĄąĆćČčĎďĐđĘęĚěĞğİıŁłŃńŇňŐőŒœŘřŚśŞşŠšŢţŤťŮůŰűŹźŻżŽžȘșȚț"  # names in the news
+UKR = "ІіЇїЄєҐґЎў"
+EXTRA = "°·«»‹›—–…№‘’‚“”„€£$§¿¡†•−×½" + LATIN + UKR
 TEXT = ASCII + CYR + EXTRA
 DIGITS = "0123456789:"
 TEMP = "0123456789-−°"
@@ -23,19 +26,16 @@ ICONS = {
     "rain": 0xEA72, "storm": 0xEA74, "snow": 0xEA73, "fog": 0xECD9,
     "haze_moon": None, "wind": 0xEC34, "droplet": 0xEA97, "umbrella": 0xEBF1,
     "sunrise": 0xEF1C, "sunset": 0xEC31, "wifi_off": 0xECFA, "news": 0xEAFD,
-    "alert": 0xEA06, "confetti": 0xEE46, "coffee": 0xEF0E,
+    "alert": 0xEA06, "confetti": 0xEE46,
 }
 ICON_CODES = sorted(v for v in ICONS.values() if v)
 
 # name, ttf, size, weight, opsz, charset
 SPECS = [
     ("f_clock", "Inter.ttf", 92, 200, 32, DIGITS),
-    ("f_temp", "Inter.ttf", 76, 200, 32, TEMP),
     ("f_mid", "Inter.ttf", 40, 300, 32, TEMP + "%., "),
     ("f_h1", "Inter.ttf", 20, 500, 18, TEXT),
     ("f_body", "Inter.ttf", 16, 400, 14, TEXT),
-    ("f_small", "Inter.ttf", 13, 400, 14, TEXT),
-    ("f_small_m", "Inter.ttf", 13, 500, 14, TEXT),
     ("i_big", "tabler-icons.ttf", 58, None, None, ICON_CODES),
     ("i_mid", "tabler-icons.ttf", 24, None, None, ICON_CODES),
     ("i_small", "tabler-icons.ttf", 15, None, None, ICON_CODES),

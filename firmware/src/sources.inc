@@ -1,33 +1,45 @@
 // Data the clock fetches by itself: AEMET OpenData (forecast, observation, warnings),
-// Spanish/Asturian/Gijón holidays (computed, no network) and Russian-language RSS news.
+// Spanish/Asturian/Gijón holidays (computed, no network), exchange rates and RSS news.
+// Everything is stored language-neutral (codes, kinds, hours); the words are chosen when drawing.
 // Included from main.cpp after Settings/Data; runs in fetchTask on core 0.
 // Memory: no PSRAM, so big responses are parsed as streams (ArduinoJson filters, tar/RSS scanners).
 
 // ---------- Sky codes (AEMET estadoCielo) ----------
-struct SkyCode { uint8_t code; const char* desc; const char* icon; };
+struct SkyCode { uint8_t from, to; const char* desc[4]; const char* icon; };  // desc: ru, en, de, es
 static const SkyCode SKY[] = {
-  {11, "Ясно", "clear"}, {12, "Малооблачно", "partly"}, {13, "Переменная облачность", "partly"},
-  {14, "Облачно", "cloud"}, {15, "Сильная облачность", "cloud"}, {16, "Пасмурно", "cloud"},
-  {17, "Высокая облачность", "partly"},
-  {23, "Облачно, дождь", "rain"}, {24, "Облачно, дождь", "rain"}, {25, "Дождь", "rain"}, {26, "Дождь", "rain"},
-  {33, "Облачно, снег", "snow"}, {34, "Облачно, снег", "snow"}, {35, "Снег", "snow"}, {36, "Снег", "snow"},
-  {43, "Небольшой дождь", "rain"}, {44, "Небольшой дождь", "rain"}, {45, "Небольшой дождь", "rain"}, {46, "Небольшой дождь", "rain"},
-  {51, "Гроза", "storm"}, {52, "Гроза", "storm"}, {53, "Гроза", "storm"}, {54, "Гроза", "storm"},
-  {61, "Гроза, небольшой дождь", "storm"}, {62, "Гроза, небольшой дождь", "storm"},
-  {63, "Гроза, небольшой дождь", "storm"}, {64, "Гроза, небольшой дождь", "storm"},
-  {71, "Небольшой снег", "snow"}, {72, "Небольшой снег", "snow"}, {73, "Небольшой снег", "snow"}, {74, "Небольшой снег", "snow"},
-  {81, "Туман", "fog"}, {82, "Дымка", "fog"}, {83, "Пыльная мгла", "fog"},
+  {11, 11, {"Ясно", "Clear", "Klar", "Despejado"}, "clear"},
+  {12, 12, {"Малооблачно", "Mostly clear", "Heiter", "Poco nuboso"}, "partly"},
+  {13, 13, {"Переменная облачность", "Partly cloudy", "Wechselnd bewölkt", "Intervalos nubosos"}, "partly"},
+  {14, 14, {"Облачно", "Cloudy", "Bewölkt", "Nuboso"}, "cloud"},
+  {15, 15, {"Сильная облачность", "Very cloudy", "Stark bewölkt", "Muy nuboso"}, "cloud"},
+  {16, 16, {"Пасмурно", "Overcast", "Bedeckt", "Cubierto"}, "cloud"},
+  {17, 17, {"Высокая облачность", "High clouds", "Hohe Wolken", "Nubes altas"}, "partly"},
+  {23, 24, {"Облачно, дождь", "Cloudy, rain", "Bewölkt, Regen", "Nuboso con lluvia"}, "rain"},
+  {25, 26, {"Дождь", "Rain", "Regen", "Lluvia"}, "rain"},
+  {33, 34, {"Облачно, снег", "Cloudy, snow", "Bewölkt, Schnee", "Nuboso con nieve"}, "snow"},
+  {35, 36, {"Снег", "Snow", "Schnee", "Nieve"}, "snow"},
+  {43, 46, {"Небольшой дождь", "Light rain", "Leichter Regen", "Lluvia escasa"}, "rain"},
+  {51, 54, {"Гроза", "Thunderstorm", "Gewitter", "Tormenta"}, "storm"},
+  {61, 64, {"Гроза, небольшой дождь", "Storm, light rain", "Gewitter, etwas Regen", "Tormenta, lluvia escasa"}, "storm"},
+  {71, 74, {"Небольшой снег", "Light snow", "Leichter Schnee", "Nieve escasa"}, "snow"},
+  {81, 81, {"Туман", "Fog", "Nebel", "Niebla"}, "fog"},
+  {82, 82, {"Дымка", "Mist", "Dunst", "Bruma"}, "fog"},
+  {83, 83, {"Пыльная мгла", "Dust haze", "Staubdunst", "Calima"}, "fog"},
 };
+const char* skyName(int code) {
+  for (auto& s : SKY) if (code >= s.from && code <= s.to) return s.desc[cfg.lang];
+  return "";
+}
 
-// "14n" -> desc + icon (sun|moon|partly|partly_n|cloud|rain|storm|snow|fog). False if empty.
-bool skyOf(const char* v, String& desc, String& icon) {
+// "14n" -> sky code (0 = unknown) + icon (sun|moon|partly|partly_n|cloud|rain|storm|snow|fog). False if empty.
+bool skyOf(const char* v, int& sky, String& icon) {
   if (!v || !*v) return false;
   int code = atoi(v);
   bool night = strchr(v, 'n') != nullptr;
-  desc = "";
+  sky = 0;
   icon = "cloud";
   for (auto& s : SKY)
-    if (s.code == code) { desc = s.desc; icon = s.icon; break; }
+    if (code >= s.from && code <= s.to) { sky = code; icon = s.icon; break; }
   if (icon == "clear") icon = night ? "moon" : "sun";
   else if (icon == "partly") icon = night ? "partly_n" : "partly";
   return true;
@@ -113,29 +125,45 @@ time_t parseRfc822(const String& s) {
 // ---------- Holidays (computed) ----------
 // National + Asturias + Gijón local days. Sunday substitutions that Asturias sometimes decides
 // on are not known in advance and are not included.
+static const char* const HOLIDAYS[][4] = {  // ru, en, de, es
+  {"Новый год", "New Year's Day", "Neujahr", "Año Nuevo"},
+  {"День волхвов", "Epiphany", "Heilige Drei Könige", "Día de Reyes"},
+  {"Карнавал", "Carnival", "Karneval", "Martes de Antroxu"},
+  {"Чистый четверг", "Maundy Thursday", "Gründonnerstag", "Jueves Santo"},
+  {"Страстная пятница", "Good Friday", "Karfreitag", "Viernes Santo"},
+  {"День труда", "Labour Day", "Tag der Arbeit", "Día del Trabajo"},
+  {"День святого Петра", "St Peter's Day", "Peter und Paul", "San Pedro"},
+  {"Успение", "Assumption Day", "Mariä Himmelfahrt", "Asunción"},
+  {"День Астурии", "Asturias Day", "Tag Asturiens", "Día de Asturias"},
+  {"День Испании", "National Day", "Nationalfeiertag", "Fiesta Nacional"},
+  {"День всех святых", "All Saints' Day", "Allerheiligen", "Todos los Santos"},
+  {"День Конституции", "Constitution Day", "Tag der Verfassung", "Constitución"},
+  {"Непорочное зачатие", "Inmaculada", "Mariä Empfängnis", "Inmaculada"},
+  {"Рождество", "Christmas Day", "Weihnachten", "Navidad"},
+};
 void holidaysOfYear(int y, std::vector<Holiday>& out) {
-  auto add = [&](long z, const char* n) { out.push_back({isoFromDays(z), n}); };
-  auto fixed = [&](int m, int d, const char* n) { add(daysFromCivil(y, m, d), n); };
+  auto add = [&](long z, int n) { out.push_back({isoFromDays(z), n}); };
+  auto fixed = [&](int m, int d, int n) { add(daysFromCivil(y, m, d), n); };
   // Easter Sunday (anonymous Gregorian algorithm).
   int a = y % 19, b = y / 100, c = y % 100, d = b / 4, e = b % 4, f = (b + 8) / 25, g = (b - f + 1) / 3;
   int h = (19 * a + b - d - g + 15) % 30, i = c / 4, k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7;
   int m = (a + 11 * h + 22 * l) / 451;
   int em = (h + l - 7 * m + 114) / 31, ed = (h + l - 7 * m + 114) % 31 + 1;
   long easter = daysFromCivil(y, em, ed);
-  fixed(1, 1, "Новый год");
-  fixed(1, 6, "День волхвов");
-  add(easter - 47, "Карнавал (Антрошу)");  // Gijón local
-  add(easter - 3, "Чистый четверг");
-  add(easter - 2, "Страстная пятница");
-  fixed(5, 1, "День труда");
-  fixed(6, 29, "День святого Петра");  // Gijón local
-  fixed(8, 15, "Успение Богородицы");
-  fixed(9, 8, "День Астурии");
-  fixed(10, 12, "День Испании");
-  fixed(11, 1, "День всех святых");
-  fixed(12, 6, "День Конституции");
-  fixed(12, 8, "Непорочное зачатие");
-  fixed(12, 25, "Рождество");
+  fixed(1, 1, 0);
+  fixed(1, 6, 1);
+  add(easter - 47, 2);  // Gijón local
+  add(easter - 3, 3);
+  add(easter - 2, 4);
+  fixed(5, 1, 5);
+  fixed(6, 29, 6);  // Gijón local
+  fixed(8, 15, 7);
+  fixed(9, 8, 8);
+  fixed(10, 12, 9);
+  fixed(11, 1, 10);
+  fixed(12, 6, 11);
+  fixed(12, 8, 12);
+  fixed(12, 25, 13);
   std::sort(out.begin(), out.end(), [](const Holiday& x, const Holiday& z) { return x.d < z.d; });
 }
 
@@ -153,21 +181,23 @@ std::vector<Holiday> upcomingHolidays(const String& today, size_t n) {
 // GET a URL; on HTTP 200 hands the body stream to `body`. Returns the HTTP code (<0 = transport error).
 String tlsErr;  // last TLS failure reason from httpsGet
 template <typename F>
-int httpsGet(const String& url, const char* apiKey, F body) {
+int httpsGetOnce(const String& url, const char* apiKey, F body) {
   WiFiClientSecure tls;
+  WiFiClient plain;  // for a user's own http:// feed
   tls.setInsecure();
+  bool secure = !url.startsWith("http://");
   HTTPClient http;
   http.useHTTP10(true);  // no chunked encoding: the stream is the plain body
   http.setTimeout(15000);
   http.setConnectTimeout(10000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setUserAgent("Mozilla/5.0 (SmallTV Graphite)");
-  if (!http.begin(tls, url)) return -100;
+  if (!http.begin(secure ? static_cast<WiFiClient&>(tls) : plain, url)) return -100;
   if (apiKey && *apiKey) http.addHeader("api_key", apiKey);
   int code = http.GET();
   if (code < 0) {  // keep the TLS reason and the memory picture for the error line
     char e[64];
-    tlsErr = tls.lastError(e, sizeof e) ? String(e) : String();
+    tlsErr = secure && tls.lastError(e, sizeof e) ? String(e) : String();
     tlsErr += " heap " + String(ESP.getFreeHeap() / 1024) + "/" + String(ESP.getMaxAllocHeap() / 1024) + "K";
   }
   if (code == 200) {
@@ -177,6 +207,14 @@ int httpsGet(const String& url, const char* apiKey, F body) {
   }
   http.end();
   return code;
+}
+// A dropped packet or a short memory squeeze breaks a TLS handshake now and then: try once more.
+template <typename F>
+int httpsGet(const String& url, const char* apiKey, F body) {
+  int code = httpsGetOnce(url, apiKey, body);
+  if (code >= 0 || code == -100) return code;
+  vTaskDelay(pdMS_TO_TICKS(2000));
+  return httpsGetOnce(url, apiKey, body);
 }
 
 String httpErr(const char* what, int code) {
@@ -204,10 +242,10 @@ bool aemetDatos(const String& path, String& datos, String& err) {
 struct Weather {
   bool ok = false;
   int t = 0, hum = -1, min = 0, max = 0, pop = -1;
-  String icon = "cloud", desc;            // now
-  String todayIcon = "cloud", todayDesc;  // whole day
-  String rainText, rainKind;
-  bool rainNow = false;
+  int sky = 0, todaySky = 0;                   // AEMET sky codes: now, whole day
+  String icon = "cloud", todayIcon = "cloud";
+  int rainMode = 0;                            // 0 none, 1 from rainHour, 2 until rainHour, 3 all day
+  String rainKind, rainHour;                   // rain|snow|storm, "15"
   std::vector<Day> days;
 };
 
@@ -259,30 +297,31 @@ bool fetchDaily(Weather& w, const String& today, int hour, String& err) {
   for (JsonVariantConst d : dias) {
     int k = i++;
     if (k < idx || k > idx + 4) continue;
-    String desc, icon;
+    int sky = 0;
+    String icon;
     JsonVariantConst sv = k == idx ? dayPeriodAt(d["estadoCielo"], hour) : dayPeriod(d["estadoCielo"]);
-    skyOf(sv.is<int>() ? String(sv.as<int>()).c_str() : jstr(sv), desc, icon);
+    skyOf(sv.is<int>() ? String(sv.as<int>()).c_str() : jstr(sv), sky, icon);
     if (icon == "moon") icon = "sun";
     if (icon == "partly_n") icon = "partly";
     int mx = lroundf(jnum(d["temperatura"]["maxima"], 0)), mn = lroundf(jnum(d["temperatura"]["minima"], 0));
     if (k == idx) {
       w.todayIcon = icon;
-      w.todayDesc = desc;
+      w.todaySky = sky;
       w.max = mx;
       w.min = mn;
       float p = jnum(dayPeriodAt(d["probPrecipitacion"], hour));
       w.pop = isnan(p) ? -1 : lroundf(p);
     } else {
-      static const char* DOW_CAP[] = {"Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"};
       Day day;
-      day.d = DOW_CAP[weekdayOf(String(jstr(d["fecha"])).substring(0, 10))];
+      day.dow = weekdayOf(String(jstr(d["fecha"])).substring(0, 10));
       day.icon = icon;
       day.max = mx;
       day.min = mn;
       w.days.push_back(day);
     }
   }
-  return idx < (int)dias.size();
+  if (!dias.size()) err = "AEMET daily: empty";
+  return dias.size() > 0;
 }
 
 // Hourly forecast: the sky / temperature / humidity right now and rain in the next 12 hours.
@@ -313,8 +352,9 @@ bool fetchHourly(Weather& w, const String& today, int hour, String& err) {
   for (JsonVariantConst d : doc[0]["prediccion"]["dia"].as<JsonArrayConst>()) {
     String date = String(jstr(d["fecha"])).substring(0, 10);
     if (date == today) {
-      String desc, icon;
-      if (skyOf(jstr(at(d["estadoCielo"], hh)), desc, icon)) { w.icon = icon; w.desc = desc; }
+      int sky = 0;
+      String icon;
+      if (skyOf(jstr(at(d["estadoCielo"], hh)), sky, icon) && sky) { w.icon = icon; w.sky = sky; }
       float t = jnum(at(d["temperatura"], hh)), hu = jnum(at(d["humedadRelativa"], hh));
       if (!isnan(t)) { w.t = lroundf(t); w.ok = true; }
       if (!isnan(hu)) w.hum = lroundf(hu);
@@ -324,24 +364,22 @@ bool fetchHourly(Weather& w, const String& today, int hour, String& err) {
       String key = date + " " + per;
       if (key < cur) continue;
       float rain = jnum(p["value"], 0), snow = jnum(at(d["nieve"], per), 0);
-      String desc, icon;
-      skyOf(jstr(at(d["estadoCielo"], per)), desc, icon);
+      int sky = 0;
+      String icon;
+      skyOf(jstr(at(d["estadoCielo"], per)), sky, icon);
       hours.push_back({key, per, rain + snow >= 0.1f, snow > 0, icon == "storm"});
     }
   }
   std::sort(hours.begin(), hours.end(), [](const H& a, const H& b) { return a.key < b.key; });
   if (hours.size() > 12) hours.resize(12);
-  auto label = [](const H& h) { return String(h.snow ? "Снег" : h.storm ? "Гроза" : "Дождь"); };
   auto kind = [](const H& h) { return String(h.snow ? "snow" : h.storm ? "storm" : "rain"); };
   if (!hours.empty() && hours[0].wet) {
-    w.rainNow = true;
     w.rainKind = kind(hours[0]);
-    const H* dry = nullptr;
-    for (auto& h : hours) if (!h.wet) { dry = &h; break; }
-    w.rainText = dry ? label(hours[0]) + " до ~" + dry->hh + ":00" : label(hours[0]) + " весь день";
+    w.rainMode = 3;
+    for (auto& h : hours) if (!h.wet) { w.rainMode = 2; w.rainHour = h.hh; break; }
   } else {
     for (auto& h : hours)
-      if (h.wet) { w.rainKind = kind(h); w.rainText = label(h) + " с ~" + h.hh + ":00"; break; }
+      if (h.wet) { w.rainKind = kind(h); w.rainMode = 1; w.rainHour = h.hh; break; }
   }
   return true;
 }
@@ -388,20 +426,30 @@ String capParam(const String& x, const char* name) {
   return b < 0 ? "" : x.substring(a, b);
 }
 
-const char* phenomenon(const String& code) {
-  static const char* const T[][2] = {
-    {"CO", "Волнение моря"}, {"VI", "Ветер"}, {"PR", "Дождь"}, {"TO", "Грозы"}, {"NE", "Снегопад"},
-    {"AT", "Жара"}, {"BT", "Мороз"}, {"NI", "Туман"}, {"PO", "Пыль"}, {"GA", "Галерна"}, {"AV", "Лавины"},
-    {"RI", "Пожароопасность"},
+// Phenomenon name by its AEMET code; `raw` (Spanish) for a code we do not know.
+String phenomenon(const String& code, const String& raw) {
+  static const char* const T[][5] = {  // code, ru, en, de, es
+    {"CO", "Волнение моря", "Coastal warning", "Küstenwarnung", "Fenómenos costeros"},
+    {"VI", "Ветер", "Wind", "Wind", "Viento"},
+    {"PR", "Дождь", "Rain", "Regen", "Lluvia"},
+    {"TO", "Грозы", "Thunderstorms", "Gewitter", "Tormentas"},
+    {"NE", "Снегопад", "Snowfall", "Schneefall", "Nevadas"},
+    {"AT", "Жара", "Heat", "Hitze", "Calor"},
+    {"BT", "Мороз", "Severe cold", "Frost", "Frío intenso"},
+    {"NI", "Туман", "Fog", "Nebel", "Niebla"},
+    {"PO", "Пыль", "Airborne dust", "Staub", "Polvo"},
+    {"GA", "Галерна", "Galerna", "Galerna", "Galerna"},
+    {"AV", "Лавины", "Avalanches", "Lawinen", "Aludes"},
+    {"RI", "Пожароопасность", "Wildfire risk", "Waldbrandgefahr", "Riesgo de incendio"},
   };
-  for (auto& p : T) if (code == p[0]) return p[1];
-  return nullptr;
+  for (auto& p : T) if (code == p[0]) return p[1 + cfg.lang];
+  return raw;
 }
 
 bool fetchAlerts(std::vector<Alert>& out, String& err) {
   String datos;
   if (!aemetDatos("/avisos_cap/ultimoelaborado/area/" + ac.area, datos, err)) return false;
-  struct Raw { Alert a; String code; };
+  struct Raw { Alert a; };
   std::vector<Raw> list;
   time_t now = time(nullptr);
   bool readOk = true;
@@ -444,9 +492,8 @@ bool fetchAlerts(std::vector<Alert>& out, String& err) {
       r.a.to = parseIso(xmlTag(info, "expires"));
       if (r.a.to <= now || r.a.from > now + 36 * 3600) continue;
       String fen = capParam(info, "AEMET-Meteoalerta fenomeno");  // "CO;Costeros"
-      r.code = fen.substring(0, 2);
-      const char* ph = phenomenon(r.code);
-      r.a.ph = ph ? String(ph) : fen.substring(fen.indexOf(';') + 1);
+      r.a.code = fen.substring(0, 2);
+      r.a.ph = fen.substring(fen.indexOf(';') + 1);
       list.push_back(r);
     }
   });
@@ -456,7 +503,7 @@ bool fetchAlerts(std::vector<Alert>& out, String& err) {
   std::vector<Raw> merged;
   for (auto& r : list) {
     Raw* prev = nullptr;
-    for (auto& m : merged) if (m.code == r.code && r.a.from <= m.a.to + 60) { prev = &m; break; }
+    for (auto& m : merged) if (m.a.code == r.a.code && r.a.from <= m.a.to + 60) { prev = &m; break; }
     if (prev) { prev->a.to = max(prev->a.to, r.a.to); prev->a.lvl = max(prev->a.lvl, r.a.lvl); }
     else merged.push_back(r);
   }
@@ -467,59 +514,152 @@ bool fetchAlerts(std::vector<Alert>& out, String& err) {
 }
 
 // ---------- Exchange rates ----------
-struct Rates { float eurUsd = 0, eurRub = 0, btcUsd = 0, btcChg = NAN; };
-
-// EUR -> USD, RUB (open.er-api.com, free, updated daily).
-bool fetchFiat(Rates& r, String& err) {
-  JsonDocument f;
-  f["rates"]["USD"] = true;
-  f["rates"]["RUB"] = true;
-  JsonDocument d;
-  bool parsed = false;
-  int code = httpsGet("https://open.er-api.com/v6/latest/EUR", nullptr, [&](Stream& s) { parsed = !deserializeJson(d, s, DeserializationOption::Filter(f)); });
-  r.eurUsd = d["rates"]["USD"] | 0.f;
-  r.eurRub = d["rates"]["RUB"] | 0.f;
-  if (code != 200 || !parsed || r.eurUsd <= 0) { err = httpErr("Курсы", code); return false; }
-  return true;
+// Every currency is kept as its value in US dollars, so any pair is one division.
+struct Currency { const char* code; const char* gecko; };  // gecko: CoinGecko id, nullptr for money
+static const Currency CUR[] = {
+  {"EUR", nullptr}, {"USD", nullptr}, {"GBP", nullptr}, {"CHF", nullptr}, {"RUB", nullptr}, {"UAH", nullptr}, {"BYN", nullptr},
+  {"KZT", nullptr}, {"GEL", nullptr}, {"AMD", nullptr}, {"AZN", nullptr}, {"UZS", nullptr}, {"TRY", nullptr}, {"PLN", nullptr},
+  {"CZK", nullptr}, {"HUF", nullptr}, {"RON", nullptr}, {"SEK", nullptr}, {"NOK", nullptr}, {"DKK", nullptr}, {"RSD", nullptr},
+  {"ILS", nullptr}, {"AED", nullptr}, {"CNY", nullptr}, {"JPY", nullptr}, {"KRW", nullptr}, {"INR", nullptr}, {"THB", nullptr},
+  {"CAD", nullptr}, {"AUD", nullptr}, {"BRL", nullptr}, {"MXN", nullptr}, {"ARS", nullptr}, {"COP", nullptr},
+  {"BTC", "bitcoin"}, {"ETH", "ethereum"}, {"SOL", "solana"}, {"TON", "the-open-network"}, {"XRP", "ripple"},
+  {"BNB", "binancecoin"}, {"LTC", "litecoin"}, {"DOGE", "dogecoin"},
+};
+static const int N_CUR = sizeof(CUR) / sizeof(CUR[0]);
+static const int N_PAIRS = 4;
+int curIndex(const String& code) {
+  for (int i = 0; i < N_CUR; i++) if (code == CUR[i].code) return i;
+  return -1;
 }
-
-// BTC/USD with the 24 h change (CoinGecko), price only from Coinbase as a fallback.
-bool fetchBtc(Rates& r, String& err) {
-  JsonDocument d;
-  bool parsed = false;
-  int code = httpsGet("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd&include_24hr_change=true", nullptr,
-                      [&](Stream& s) { parsed = !deserializeJson(d, s); });
-  if (code == 200 && parsed && (d["bitcoin"]["usd"] | 0.f) > 0) {
-    r.btcUsd = d["bitcoin"]["usd"] | 0.f;
-    r.btcChg = d["bitcoin"]["usd_24h_change"] | NAN;
-    return true;
+// cfg.pairs is "EUR/USD,EUR/RUB,,BTC/USD": row `n` -> currency indexes; false for an empty row.
+bool pairAt(const String& pairs, int n, int& base, int& quote) {
+  base = quote = -1;
+  int a = 0;
+  while (n-- > 0) {
+    a = pairs.indexOf(',', a);
+    if (a < 0) return false;
+    a++;
   }
-  JsonDocument c;
-  code = httpsGet("https://api.coinbase.com/v2/prices/BTC-USD/spot", nullptr, [&](Stream& s) { parsed = !deserializeJson(c, s); });
-  float v = atof(jstr(c["data"]["amount"]));
-  if (code == 200 && parsed && v > 0) { r.btcUsd = v; r.btcChg = NAN; return true; }
-  err = httpErr("BTC", code);
+  int b = pairs.indexOf(',', a);
+  String p = pairs.substring(a, b < 0 ? pairs.length() : b);
+  int s = p.indexOf('/');
+  if (s < 0) return false;
+  base = curIndex(p.substring(0, s));
+  quote = curIndex(p.substring(s + 1));
+  return base >= 0 && quote >= 0 && base != quote;
+}
+bool usesCur(const String& pairs, int cur) {
+  for (int n = 0, b, q; n < N_PAIRS; n++) if (pairAt(pairs, n, b, q) && (b == cur || q == cur)) return true;
+  return false;
+}
+bool usesCrypto(const String& pairs) {
+  for (int i = 0; i < N_CUR; i++) if (CUR[i].gecko && usesCur(pairs, i)) return true;
   return false;
 }
 
-// ---------- Russian-language RSS news ----------
-struct Feed { const char* src; const char* url; const char* group; };
+// Money: EUR based table from open.er-api.com (free, updated daily).
+bool fetchFiat(float* usd, String& err) {
+  JsonDocument f;
+  for (auto& c : CUR) if (!c.gecko) f["rates"][c.code] = true;
+  JsonDocument d;
+  bool parsed = false;
+  int code = httpsGet("https://open.er-api.com/v6/latest/EUR", nullptr, [&](Stream& s) { parsed = !deserializeJson(d, s, DeserializationOption::Filter(f)); });
+  float eurUsd = d["rates"]["USD"] | 0.f;
+  if (code != 200 || !parsed || eurUsd <= 0) { err = httpErr(L("Курсы", "Rates", "Kurse", "Divisas"), code); return false; }
+  for (int i = 0; i < N_CUR; i++) {
+    if (CUR[i].gecko) continue;
+    float v = d["rates"][CUR[i].code] | 0.f;
+    if (v > 0) usd[i] = eurUsd / v;
+  }
+  return true;
+}
+
+// Crypto used in the pairs, with the 24 h change (CoinGecko); Coinbase (price only) as a fallback.
+bool fetchCrypto(const String& pairs, float* usd, float* chg, String& err) {
+  String ids;
+  for (int i = 0; i < N_CUR; i++)
+    if (CUR[i].gecko && usesCur(pairs, i)) ids += (ids.length() ? "," : "") + String(CUR[i].gecko);
+  JsonDocument d;
+  int code = httpsGet("https://api.coingecko.com/api/v3/simple/price?ids=" + ids + "&vs_currencies=usd&include_24hr_change=true", nullptr,
+                      [&](Stream& s) { deserializeJson(d, s); });
+  bool all = true;
+  for (int i = 0; i < N_CUR; i++) {
+    if (!CUR[i].gecko || !usesCur(pairs, i)) continue;
+    float v = d[CUR[i].gecko]["usd"] | 0.f;
+    if (code == 200 && v > 0) {
+      usd[i] = v;
+      chg[i] = d[CUR[i].gecko]["usd_24h_change"] | NAN;
+      continue;
+    }
+    JsonDocument c;
+    int code2 = httpsGet(String("https://api.coinbase.com/v2/prices/") + CUR[i].code + "-USD/spot", nullptr, [&](Stream& s) { deserializeJson(c, s); });
+    v = atof(jstr(c["data"]["amount"]));
+    if (code2 == 200 && v > 0) { usd[i] = v; chg[i] = NAN; }
+    else { all = false; err = httpErr(CUR[i].code, code2); }
+  }
+  return all;
+}
+
+// ---------- RSS news ----------
+struct Feed { const char* src; const char* url; uint8_t group; };
+// Feed groups in the settings page: language + topic.
+static const char* const FEED_GROUPS[] = {"Русский: зарубежные", "Русский: российские", "Русский: технологии", "English", "Deutsch", "Español"};
+static const uint8_t FEED_GROUP_LANG[] = {0, 0, 0, 1, 2, 3};
+static const int N_GROUPS = sizeof(FEED_GROUPS) / sizeof(FEED_GROUPS[0]);
 // Index = bit in cfg.newsMask; append new feeds at the end so saved choices keep their meaning.
 static const Feed FEEDS[] = {
-  {"DW", "https://rss.dw.com/xml/rss-ru-news", "Зарубежные"},
-  {"BBC", "https://feeds.bbci.co.uk/russian/rss.xml", "Зарубежные"},
-  {"Свобода", "https://www.svoboda.org/api/", "Зарубежные"},
-  {"Euronews", "https://ru.euronews.com/rss", "Зарубежные"},
-  {"ТАСС", "https://tass.ru/rss/v2.xml", "Российские"},
-  {"Интерфакс", "https://www.interfax.ru/rss", "Российские"},
-  {"Lenta.ru", "https://lenta.ru/rss/news", "Российские"},
-  {"Коммерсантъ", "https://www.kommersant.ru/rss/news.xml", "Российские"},
-  {"Ведомости", "https://www.vedomosti.ru/rss/news", "Российские"},
-  {"Хабр", "https://habr.com/ru/rss/news/", "Технологии"},
-  {"3DNews", "https://3dnews.ru/news/rss/", "Технологии"},
-  {"iXBT", "https://www.ixbt.com/export/news/rss.xml", "Технологии"},
+  {"DW", "https://rss.dw.com/xml/rss-ru-news", 0},
+  {"BBC", "https://feeds.bbci.co.uk/russian/rss.xml", 0},
+  {"Свобода", "https://www.svoboda.org/api/", 0},
+  {"Euronews", "https://ru.euronews.com/rss", 0},
+  {"ТАСС", "https://tass.ru/rss/v2.xml", 1},
+  {"Интерфакс", "https://www.interfax.ru/rss", 1},
+  {"Lenta.ru", "https://lenta.ru/rss/news", 1},
+  {"Коммерсантъ", "https://www.kommersant.ru/rss/news.xml", 1},
+  {"Ведомости", "https://www.vedomosti.ru/rss/news", 1},
+  {"Хабр", "https://habr.com/ru/rss/news/", 2},
+  {"3DNews", "https://3dnews.ru/news/rss/", 2},
+  {"iXBT", "https://www.ixbt.com/export/news/rss.xml", 2},
+  {"BBC News", "https://feeds.bbci.co.uk/news/world/rss.xml", 3},
+  {"DW News", "https://rss.dw.com/xml/rss-en-world", 3},
+  {"The Guardian", "https://www.theguardian.com/world/rss", 3},
+  {"Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml", 3},
+  {"Tagesschau", "https://www.tagesschau.de/index~rss2.xml", 4},
+  {"DW Deutsch", "https://rss.dw.com/xml/rss-de-top", 4},
+  {"Spiegel", "https://www.spiegel.de/schlagzeilen/index.rss", 4},
+  {"heise", "https://www.heise.de/rss/heise.rdf", 4},
+  {"BBC Mundo", "https://feeds.bbci.co.uk/mundo/rss.xml", 5},
+  {"El País", "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada", 5},
+  {"El Mundo", "https://e00-elmundo.uecdn.es/elmundo/rss/portada.xml", 5},
+  {"El Comercio", "https://www.elcomercio.es/rss/2.0/?section=gijon", 5},
 };
 static const int N_FEEDS = sizeof(FEEDS) / sizeof(FEEDS[0]);
+
+// Fold characters the fonts do not have: exotic spaces -> ' ', soft hyphens, zero-width marks and
+// emoji -> nothing, non-breaking hyphen -> '-'.
+String foldText(const String& in) {
+  String o;
+  o.reserve(in.length());
+  for (size_t i = 0; i < in.length();) {
+    uint8_t c = in[i];
+    size_t n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+    uint32_t cp = c;
+    if (n == 2) cp = (c & 0x1F) << 6 | (in[i + 1] & 0x3F);
+    if (n == 3 && i + 2 < in.length()) cp = (c & 0x0F) << 12 | (in[i + 1] & 0x3F) << 6 | (in[i + 2] & 0x3F);
+    if (n == 4) cp = 0x10000;
+    if (cp == 0xA0 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x2028 || cp == 0x2029) {
+      if (o.length() && o[o.length() - 1] != ' ') o += ' ';
+    } else if (cp == 0x2010 || cp == 0x2011) {
+      o += '-';
+    } else if (cp == ' ' && o.length() && o[o.length() - 1] == ' ') {
+    } else if (cp != 0xAD && !(cp >= 0x200B && cp <= 0x200F) && cp != 0xFEFF && cp != 0xFE0F && cp < 0x10000) {
+      for (size_t k = 0; k < n && i + k < in.length(); k++) o += in[i + k];
+    }
+    i += n;
+  }
+  o.trim();
+  return o;
+}
 
 String xmlText(String s) {
   int a = s.indexOf("<![CDATA[");
@@ -544,7 +684,7 @@ String xmlText(String s) {
         if (cp) {  // UTF-8 encode
           if (cp < 0x80) o += (char)cp;
           else if (cp < 0x800) { o += (char)(0xC0 | cp >> 6); o += (char)(0x80 | (cp & 63)); }
-          else { o += (char)(0xE0 | cp >> 12); o += (char)(0x80 | ((cp >> 6) & 63)); o += (char)(0x80 | (cp & 63)); }
+          else if (cp < 0x10000) { o += (char)(0xE0 | cp >> 12); o += (char)(0x80 | ((cp >> 6) & 63)); o += (char)(0x80 | (cp & 63)); }
         }
         i = e;
         continue;
@@ -554,8 +694,7 @@ String xmlText(String s) {
     if (c == ' ' && o.length() && o[o.length() - 1] == ' ') continue;
     o += c;
   }
-  o.trim();
-  return o;
+  return foldText(o);
 }
 
 // Streams the feed and keeps only <title> and <pubDate> of each <item>: some feeds carry the whole
@@ -617,7 +756,7 @@ bool fetchFeed(const String& src, const String& url, std::vector<News>& out, siz
     }
   });
   if (code != 200) err = httpErr(src.c_str(), code) + (code < 0 ? " (" + tlsErr + ")" : String());
-  else if (out.size() == before) err = src + ": нет новостей";
+  else if (out.size() == before) err = src + L(": нет новостей", ": no news", ": keine Meldungen", ": sin noticias");
   return out.size() > before;
 }
 
@@ -626,7 +765,7 @@ bool fetchFeed(const String& src, const String& url, std::vector<News>& out, siz
 bool fetchNews(std::vector<News>& out, size_t n, uint32_t mask, const String& ownName, const String& ownUrl, String& err) {
   std::vector<std::pair<String, String>> feeds;
   for (int i = 0; i < N_FEEDS; i++) if (mask & (1UL << i)) feeds.push_back({FEEDS[i].src, FEEDS[i].url});
-  if (ownUrl.startsWith("http")) feeds.push_back({ownName.length() ? ownName : String("Своя лента"), ownUrl});
+  if (ownUrl.startsWith("http")) feeds.push_back({ownName.length() ? ownName : String("RSS"), ownUrl});
   if (feeds.empty()) { out.clear(); return true; }
   std::vector<std::vector<News>> lists;
   bool any = false;

@@ -1,4 +1,4 @@
-// SmallTV Graphite - clock, AEMET weather and Spanish news in Russian for GeekMagic SmallTV-PRO.
+// SmallTV Graphite - clock, AEMET weather, RSS news and exchange rates for GeekMagic SmallTV-PRO.
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <DNSServer.h>
@@ -13,6 +13,7 @@
 #include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
+#include <lwip/sockets.h>
 #include <time.h>
 
 #include <mutex>
@@ -61,6 +62,8 @@ struct Settings {
   // Rotation order, one letter per screen: C clock, W weather, A warnings, N news, R rates.
   // Upper case = shown, lower case = switched off (keeps its place in the list).
   String order = "CWANR";
+  int lang = 1;                    // 0 ru, 1 en, 2 de, 3 es
+  String pairs = "EUR/USD,EUR/GBP,EUR/CHF,BTC/USD";  // rows of the rates screen
   int secAlert = 10;
   String tz = TZ_SPAIN;  // POSIX TZ string
   int secRates = 10;
@@ -73,6 +76,11 @@ struct Settings {
 } cfg;
 bool forceAp = false;  // set by the 10 s touch reset: boot straight into the setup hotspot
 Preferences prefs;
+
+// Interface text in the chosen language.
+const char* L(const char* ru, const char* en, const char* de, const char* es) {
+  return cfg.lang == 0 ? ru : cfg.lang == 2 ? de : cfg.lang == 3 ? es : en;
+}
 
 // Keep only known screen letters, once each; add missing ones switched off; the clock is always on.
 String sanitizeOrder(const String& in) {
@@ -99,6 +107,10 @@ void applyTz() {
 
 void loadSettings() {
   prefs.begin("graphite", true);
+  // Clocks set up before 2.8 had no language setting: they were Russian with rouble rates.
+  bool old = prefs.isKey("bday") && !prefs.isKey("lang");
+  cfg.lang = constrain(prefs.getInt("lang", old ? 0 : 1), 0, 3);
+  cfg.pairs = prefs.getString("pairs", old ? "EUR/USD,EUR/RUB,USD/RUB,BTC/USD" : "EUR/USD,EUR/GBP,EUR/CHF,BTC/USD");
   cfg.ssid = prefs.getString("ssid", "");
   cfg.pass = prefs.getString("pass", "");
   cfg.adminPass = prefs.getString("adm", "");
@@ -125,7 +137,7 @@ void loadSettings() {
   cfg.secAlert = prefs.getInt("tal", prefs.getInt("twx", 10));
   cfg.tz = prefs.getString("tz", TZ_SPAIN);
   cfg.secRates = prefs.getInt("trts", 10);
-  cfg.newsMask = prefs.getUInt("nsrc", 3);
+  cfg.newsMask = prefs.getUInt("nsrc", old ? 3 : 0x3000);  // DW + BBC, Russian or English
   cfg.ownFeedName = prefs.getString("nname", "");
   cfg.ownFeedUrl = prefs.getString("nurl", "");
   cfg.newsEvery = prefs.getInt("nint", 30);
@@ -147,6 +159,8 @@ void loadSettings() {
 
 void saveSettings() {
   prefs.begin("graphite", false);
+  prefs.putInt("lang", cfg.lang);
+  prefs.putString("pairs", cfg.pairs);
   prefs.putString("ssid", cfg.ssid);
   prefs.putString("pass", cfg.pass);
   prefs.remove("srv");  // the VPS backend is gone
@@ -238,24 +252,27 @@ void crashGuard() {
 }
 
 // ---------- Data ----------
-struct Day { String d, icon; int max = 0, min = 0; };
+struct Day { String icon; int dow = 0; int max = 0, min = 0; };
 struct News { String title, src; time_t ts = 0; };
-struct Alert { int lvl = 1; String ph, txt; time_t from = 0, to = 0; };
-struct Holiday { String d, n; };
+struct Alert { int lvl = 1; String code, ph; time_t from = 0, to = 0; };
+struct Holiday { String d; int n; };
 struct Data {
   bool hasWeather = false;
-  String city, icon, desc, sunrise, sunset;  // icon/desc: right now
-  String todayIcon = "cloud", todayDesc;      // forecast for the whole day
-  int t = 0, min = 0, max = 0, hum = -1, wind = -1, pop = -1;
-  String rainText, rainKind;  // "Дождь с ~15:00", rain|snow|storm; empty = no rain in 12 h
-  bool rainNow = false;
+  String city, icon = "cloud";                // icon: right now
+  String todayIcon = "cloud";                 // forecast for the whole day
+  int todaySky = 0;                           // AEMET sky code
+  int t = 0, min = 0, max = 0, hum = -1, pop = -1;
+  time_t tAt = 0;                             // when t / hum were last updated, 0 = unknown
+  int rainMode = 0;                           // see Weather
+  String rainKind, rainHour;
+  time_t rainAt = 0;
   std::vector<Day> days;
   std::vector<News> news;
   std::vector<Alert> alerts;
   std::vector<Holiday> hol;
   time_t fetchedAt = 0;
   String error;  // last fetch error, "" when the last fetch worked
-  float eurUsd = 0, eurRub = 0, btcUsd = 0, btcChg = NAN;  // exchange rates
+  float usd[48] = {0}, chg[48] = {0};         // per CUR[]: value in USD, 24 h change in % (NAN = unknown)
   time_t ratesAt = 0;
 };
 // `data` and the cfg strings are shared with the fetch task (core 0):
@@ -265,19 +282,15 @@ std::mutex dataMutex;
 volatile bool fetchNow = true;
 volatile bool fetchWxNow = false, fetchNewsNow = false, fetchRatesNow = false;  // after a settings change
 
-void setError(const String& e) {
-  std::lock_guard<std::mutex> lock(dataMutex);
-  data.error = e;
-}
-
 struct AemetCfg { String key, mun, station, area, zone; } ac;  // fetch task's copy of the settings
 #include "sources.inc"
+static_assert(N_CUR <= 48, "Data::usd is too small");
 
-String errWx, errAl, errNews, errRates;
+String errWx, errAl, errNews, errFiat, errCrypto;
 
 void publishErrors() {
   String e;
-  for (auto* x : {&errWx, &errAl, &errNews, &errRates})
+  for (auto* x : {&errWx, &errAl, &errNews, &errFiat, &errCrypto})
     if (x->length()) e += (e.length() ? " · " : "") + *x;
   std::lock_guard<std::mutex> lock(dataMutex);
   data.error = e;
@@ -293,10 +306,19 @@ void fetchTask(void*) {
     tm t;
     if (WiFi.status() != WL_CONNECTED || !getLocalTime(&t, 0) || t.tm_year < 120) continue;
     if (fetchNow) { fetchNow = false; nextWx = nextAl = nextNews = nextFiat = nextBtc = millis(); }
-    if (fetchWxNow) { fetchWxNow = false; nextWx = nextAl = millis(); }
+    if (fetchWxNow) {  // maybe another town: forget the old one
+      fetchWxNow = false;
+      nextWx = nextAl = millis();
+      std::lock_guard<std::mutex> lock(dataMutex);
+      data.hasWeather = false;
+      data.tAt = data.rainAt = 0;
+      data.rainMode = 0;
+      data.hum = -1;
+      data.alerts.clear();
+    }
     if (fetchNewsNow) { fetchNewsNow = false; nextNews = millis(); }
     if (fetchRatesNow) { fetchRatesNow = false; nextFiat = nextBtc = millis(); }
-    String city, ownName, ownUrl;
+    String city, ownName, ownUrl, pairs;
     bool showRates;
     uint32_t newsMask;
     int newsEvery;
@@ -308,6 +330,7 @@ void fetchTask(void*) {
       newsMask = cfg.newsMask;
       newsEvery = cfg.newsEvery;
       showRates = cfg.showRates;
+      pairs = cfg.pairs;
       ac = {cfg.aemetKey, cfg.aemetMun, cfg.aemetStation, cfg.alertArea, cfg.alertZone};
     }
     char td[11];
@@ -322,8 +345,8 @@ void fetchTask(void*) {
     }
 
     if (!ac.key.length()) {
-      errWx = "нет ключа AEMET";
-      errAl = "";
+      String e = L("нет ключа AEMET", "no AEMET key", "kein AEMET-Schlüssel", "falta la clave de AEMET");
+      if (errWx != e || errAl.length()) { errWx = e; errAl = ""; publishErrors(); }
     } else if (due(nextWx)) {
       Weather w;
       String e;
@@ -331,26 +354,32 @@ void fetchTask(void*) {
       if (ok) {
         vTaskDelay(pdMS_TO_TICKS(1500));
         String e2;
-        fetchHourly(w, today, t.tm_hour, e2);
+        bool hourly = fetchHourly(w, today, t.tm_hour, e2);
         vTaskDelay(pdMS_TO_TICKS(1500));
         fetchObservation(w, e2);
         std::lock_guard<std::mutex> lock(dataMutex);
-        data.hasWeather = true;
+        time_t now = time(nullptr);
         data.city = city;
-        data.t = w.ok ? w.t : w.max;
-        data.hum = w.hum;
-        data.icon = w.desc.length() ? w.icon : w.todayIcon;
-        data.desc = w.desc.length() ? w.desc : w.todayDesc;
+        // When only the hourly forecast or the station fails, keep the previous "now" values:
+        // refreshView() drops them once they are too old.
+        if (w.ok) { data.t = w.t; data.tAt = now; if (w.hum >= 0) data.hum = w.hum; }
+        if (hourly) {
+          data.icon = w.sky ? w.icon : w.todayIcon;
+          data.rainMode = w.rainMode;
+          data.rainKind = w.rainKind;
+          data.rainHour = w.rainHour;
+          data.rainAt = now;
+        } else if (!data.rainAt) {
+          data.icon = w.todayIcon;
+        }
+        data.hasWeather = true;
         data.todayIcon = w.todayIcon;
-        data.todayDesc = w.todayDesc;
+        data.todaySky = w.todaySky;
         data.min = w.min;
         data.max = w.max;
         data.pop = w.pop;
-        data.rainText = w.rainText;
-        data.rainKind = w.rainKind;
-        data.rainNow = w.rainNow;
         data.days = w.days;
-        data.fetchedAt = time(nullptr);
+        data.fetchedAt = now;
       }
       errWx = ok ? "" : e;
       nextWx = millis() + (ok ? 15UL : 3UL) * 60 * 1000;
@@ -371,31 +400,29 @@ void fetchTask(void*) {
     }
 
     if (showRates && due(nextFiat)) {
-      Rates r;
+      float usd[N_CUR] = {0};
       String e;
-      bool ok = fetchFiat(r, e);
+      bool ok = fetchFiat(usd, e);
       if (ok) {
         std::lock_guard<std::mutex> lock(dataMutex);
-        data.eurUsd = r.eurUsd;
-        data.eurRub = r.eurRub;
+        for (int i = 0; i < N_CUR; i++) if (usd[i] > 0) data.usd[i] = usd[i];
         data.ratesAt = time(nullptr);
       }
-      errRates = ok ? "" : e;
+      errFiat = ok ? "" : e;
       nextFiat = millis() + (ok ? 60UL : 5UL) * 60 * 1000;
       publishErrors();
       continue;
     }
     if (showRates && due(nextBtc)) {
-      Rates r;
-      String e;
-      bool ok = fetchBtc(r, e);
-      if (ok) {
+      bool ok = true;
+      errCrypto = "";
+      if (usesCrypto(pairs)) {
+        float usd[N_CUR] = {0}, chg[N_CUR] = {0};
+        ok = fetchCrypto(pairs, usd, chg, errCrypto);
         std::lock_guard<std::mutex> lock(dataMutex);
-        data.btcUsd = r.btcUsd;
-        data.btcChg = r.btcChg;
-        data.ratesAt = time(nullptr);
+        for (int i = 0; i < N_CUR; i++)
+          if (usd[i] > 0) { data.usd[i] = usd[i]; data.chg[i] = chg[i]; data.ratesAt = time(nullptr); }
       }
-      errRates = ok ? "" : e;
       nextBtc = millis() + (ok ? 5UL : 2UL) * 60 * 1000;
       publishErrors();
       continue;
@@ -432,7 +459,7 @@ struct Font {
   lgfx::VLWfont vlw;
   void load(const uint8_t* p) { src.set(p); vlw.loadFont(&src); }
 };
-Font fClock, fTemp, fMid, fH1, fBody, fSmall, fSmallM, iBig, iMid, iSmall;
+Font fClock, fMid, fH1, fBody, iBig, iMid, iSmall;
 
 void use(Font& f, uint32_t color) {
   cv->setFont(&f.vlw);
@@ -453,12 +480,13 @@ void glyph(Font& f, const char* g, int x, int y, uint32_t c) {
   cv->drawString(g, x - ox, y - oy);
 }
 
+size_t charLen(uint8_t c) { return c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4; }  // UTF-8
+
 // Text with extra letter spacing, centred on x.
 void spaced(const String& s, int cx, int y, int spacing) {
   std::vector<String> chars;
   for (size_t i = 0; i < s.length();) {
-    uint8_t c = s[i];
-    size_t n = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4;
+    size_t n = charLen(s[i]);
     chars.push_back(s.substring(i, i + n));
     i += n;
   }
@@ -469,32 +497,36 @@ void spaced(const String& s, int cx, int y, int spacing) {
   for (auto& ch : chars) { text(ch, x, y); x += width(ch) + spacing; }
 }
 
-// Word wrap for UTF-8 text in the current font. The last line gets "…" when text does not fit.
+// Word wrap for UTF-8 text in the current font; words wider than a line are split. The last line
+// gets "…" when the text does not fit.
 std::vector<String> wrap(const String& s, int maxW, int maxLines) {
   std::vector<String> lines;
-  String line, word;
-  auto push = [&](const String& l) { lines.push_back(l); };
-  String src = s + " ";
-  for (size_t i = 0; i < src.length(); i++) {
-    char c = src[i];
-    if (c != ' ') { word += c; continue; }
-    if (!word.length()) continue;
+  String line;
+  size_t i = 0;
+  while (i < s.length() && (int)lines.size() < maxLines) {
+    if (s[i] == ' ') { i++; continue; }
+    int e = s.indexOf(' ', i);
+    if (e < 0) e = s.length();
+    String word = s.substring(i, e);
+    i = e;
     String candidate = line.length() ? line + " " + word : word;
-    if (width(candidate) <= maxW) {
-      line = candidate;
-    } else {
-      if (line.length()) push(line);
-      line = word;
+    if (width(candidate) <= maxW) { line = candidate; continue; }
+    if (line.length()) lines.push_back(line);
+    while (width(word) > maxW && (int)lines.size() < maxLines) {
+      size_t cut = charLen(word[0]);
+      for (size_t k = cut; k < word.length(); k += charLen(word[k])) {
+        if (width(word.substring(0, k)) > maxW) break;
+        cut = k;
+      }
+      lines.push_back(word.substring(0, cut));
+      word = word.substring(cut);
     }
-    word = "";
-    if ((int)lines.size() >= maxLines) break;
+    line = word;
   }
-  if (line.length() && (int)lines.size() < maxLines) push(line);
-  bool truncated = false;
-  {
-    String joined;
-    for (auto& l : lines) joined += (joined.length() ? " " : "") + l;
-    truncated = joined.length() < s.length();
+  while (i < s.length() && s[i] == ' ') i++;
+  bool truncated = i < s.length();
+  if (line.length()) {
+    if ((int)lines.size() < maxLines) lines.push_back(line); else truncated = true;
   }
   if (truncated && !lines.empty()) {
     String& last = lines.back();
@@ -627,11 +659,29 @@ int32_t animPhase = -1;
 String iconForce;
 String sceneForce;  // /screen.bmp?bg=rain test hook
 
-const char* DOW_UP[] = {"ВОСКРЕСЕНЬЕ", "ПОНЕДЕЛЬНИК", "ВТОРНИК", "СРЕДА", "ЧЕТВЕРГ", "ПЯТНИЦА", "СУББОТА"};
-const char* DOW_SHORT[] = {"вс", "пн", "вт", "ср", "чт", "пт", "сб"};
-const char* MONTHS[] = {"января", "февраля", "марта", "апреля", "мая", "июня",
-                        "июля", "августа", "сентября", "октября", "ноября", "декабря"};
-const char* LEVEL_NAME[] = {"", "Жёлтый уровень", "Оранжевый уровень", "Красный уровень"};
+// Tables by language: ru, en, de, es.
+const char* const DOW_UP[4][7] = {
+  {"ВОСКРЕСЕНЬЕ", "ПОНЕДЕЛЬНИК", "ВТОРНИК", "СРЕДА", "ЧЕТВЕРГ", "ПЯТНИЦА", "СУББОТА"},
+  {"SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"},
+  {"SONNTAG", "MONTAG", "DIENSTAG", "MITTWOCH", "DONNERSTAG", "FREITAG", "SAMSTAG"},
+  {"DOMINGO", "LUNES", "MARTES", "MIÉRCOLES", "JUEVES", "VIERNES", "SÁBADO"}};
+const char* const DOW_CAP[4][7] = {  // forecast columns
+  {"Вс", "Пн", "Вт", "Ср", "Чт", "Пт", "Сб"}, {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"},
+  {"So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"}, {"Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"}};
+const char* const DOW_SHORT[4][7] = {  // inside a sentence
+  {"вс", "пн", "вт", "ср", "чт", "пт", "сб"}, {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"},
+  {"So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"}, {"dom", "lun", "mar", "mié", "jue", "vie", "sáb"}};
+const char* const MONTHS[4][12] = {
+  {"января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"},
+  {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"},
+  {"Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"},
+  {"enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"}};
+const char* const LEVEL_NAME[4][4] = {
+  {"", "Жёлтый уровень", "Оранжевый уровень", "Красный уровень"}, {"", "Yellow level", "Orange level", "Red level"},
+  {"", "Stufe Gelb", "Stufe Orange", "Stufe Rot"}, {"", "Nivel amarillo", "Nivel naranja", "Nivel rojo"}};
+String dateText(const tm& t) {  // "3 декабря", "3 December", "3. Dezember", "3 de diciembre"
+  return String(t.tm_mday) + L(" ", " ", ". ", " de ") + MONTHS[cfg.lang][t.tm_mon];
+}
 const uint32_t LEVEL_COLOR[] = {C_MUTED, 0xFFD23F, 0xFF8A3D, 0xFF453A};
 
 bool timeValid(tm& t) { return getLocalTime(&t, 0) && t.tm_year > 120; }
@@ -644,10 +694,23 @@ bool isNight() {
   return cfg.nightFrom > cfg.nightTo ? (t.tm_hour >= cfg.nightFrom || t.tm_hour < cfg.nightTo)
                                      : (t.tm_hour >= cfg.nightFrom && t.tm_hour < cfg.nightTo);
 }
-bool nightAwake() { return nightWakeUntil && (int32_t)(nightWakeUntil - millis()) > 0; }
+bool nightAwake() {
+  // Forget an expired wake-up: left alone, the 32-bit millis() comparison turns true again after 25 days.
+  if (nightWakeUntil && (int32_t)(nightWakeUntil - millis()) <= 0) nightWakeUntil = 0;
+  return nightWakeUntil != 0;
+}
 bool nightFace = false;  // /screen.bmp?night=1 test hook
 bool nightMode() { return nightFace || (cfg.nightClock && isNight() && !nightAwake()); }
-uint32_t animMs() { return animPhase >= 0 ? (uint32_t)animPhase : millis(); }
+// Animation clock. The scenes use float maths, which gets coarse for big numbers (after a couple of
+// weeks of uptime everything would jerk), so it restarts now and then: on a screen change after
+// 10 minutes (invisible), or after 2 hours at the latest.
+uint32_t animBase = 0;
+void animRebase() { if (millis() - animBase > 600000) animBase = millis(); }
+uint32_t animMs() {
+  if (animPhase >= 0) return animPhase;
+  if (millis() - animBase > 7200000) animBase = millis();
+  return millis() - animBase;
+}
 
 String temp(int t) { return String(t) + "°"; }
 
@@ -659,13 +722,22 @@ String isoDay(time_t ts) {
   return b;
 }
 
-// "Сегодня: День Конституции" / "Завтра праздник: …" or "".
+// "Rain from ~15:00", "Rain until ~15:00", "Rain all day" or "".
+String rainLine(const Data& d) {
+  if (!d.rainMode) return "";
+  String s = d.rainKind == "snow" ? L("Снег", "Snow", "Schnee", "Nieve")
+           : d.rainKind == "storm" ? L("Гроза", "Storm", "Gewitter", "Tormenta") : L("Дождь", "Rain", "Regen", "Lluvia");
+  if (d.rainMode == 3) return s + L(" весь день", " all day", " ganztags", " todo el día");
+  return s + (d.rainMode == 1 ? L(" с ~", " from ~", " ab ~", " desde ~") : L(" до ~", " until ~", " bis ~", " hasta ~")) + d.rainHour + ":00";
+}
+
+// "Today: Constitution Day" / "Tomorrow: ..." or "".
 String holidayLine(const Data& d) {
   if (d.hol.empty() || time(nullptr) < 1700000000) return "";
   time_t now = time(nullptr);
   String today = isoDay(now), tomorrow = isoDay(now + 86400);
-  for (auto& h : d.hol) if (h.d == today) return "Сегодня: " + h.n;
-  for (auto& h : d.hol) if (h.d == tomorrow) return "Завтра: " + h.n;
+  for (auto& h : d.hol) if (h.d == today) return L("Сегодня: ", "Today: ", "Heute: ", "Hoy: ") + String(HOLIDAYS[h.n][cfg.lang]);
+  for (auto& h : d.hol) if (h.d == tomorrow) return L("Завтра: ", "Tomorrow: ", "Morgen: ", "Mañana: ") + String(HOLIDAYS[h.n][cfg.lang]);
   return "";
 }
 
@@ -692,7 +764,7 @@ void drawNightClock() {
   if (ok) snprintf(hm, sizeof hm, "%02d:%02d", t.tm_hour, t.tm_min); else strcpy(hm, "--:--");
   text(hm, 120, 146, textdatum_t::baseline_center);
   use(fBody, 0x6A6A6A);
-  if (ok) text(String(DOW_SHORT[t.tm_wday]) + ", " + String(t.tm_mday) + " " + MONTHS[t.tm_mon], 120, 180, textdatum_t::baseline_center);
+  if (ok) text(String(DOW_SHORT[cfg.lang][t.tm_wday]) + ", " + dateText(t), 120, 180, textdatum_t::baseline_center);
   if (wifiStarted && WiFi.status() != WL_CONNECTED) {
     use(iSmall, 0x5A5A5A);
     text(ICON_WIFI_OFF, 222, 30, textdatum_t::baseline_right);
@@ -704,7 +776,7 @@ void drawClock(const Data& d) {
   tm t;
   bool ok = timeValid(t);
   use(fBody, C_MUTED);
-  spaced(ok ? DOW_UP[t.tm_wday] : "", 120, 26, 2);
+  spaced(ok ? DOW_UP[cfg.lang][t.tm_wday] : "", 120, 26, 2);
 
   use(fClock, C_FG);
   char hm[6];
@@ -712,11 +784,11 @@ void drawClock(const Data& d) {
   text(hm, 120, 106, textdatum_t::baseline_center);
 
   use(fBody, C_FG);
-  if (ok) text(String(t.tm_mday) + " " + MONTHS[t.tm_mon], 120, 134, textdatum_t::baseline_center);
+  if (ok) text(dateText(t), 120, 134, textdatum_t::baseline_center);
 
   // One info line: holiday, else rain.
   String hol = holidayLine(d);
-  String info = hol.length() ? hol : d.rainText;
+  String info = hol.length() ? hol : rainLine(d);
   if (info.length()) {
     uint32_t col = hol.length() ? C_ACCENT : C_FG;
     use(fBody, col);
@@ -735,9 +807,8 @@ void drawClock(const Data& d) {
   // Bottom: temperature now (left) and humidity (right).
   use(fBody, C_MUTED);
   text(d.city.length() ? d.city : cfg.city, 20, 177);
-  text("влажность", 220, 177, textdatum_t::baseline_right);
-  if (d.hasWeather) {
-    String ic = d.icon == "partly_n" ? "moon" : d.icon;
+  text(L("влажность", "humidity", "Feuchte", "humedad"), 220, 177, textdatum_t::baseline_right);
+  if (d.hasWeather && d.tAt) {
     weatherIcon(d.icon, 33, 203, iMid, iSmall, 24);
     use(fMid, C_FG);
     text(temp(d.t), 52, 218);
@@ -783,7 +854,7 @@ String upper(const String& in) {
 // Forecast: today (animated icon, max / min, description, rain) and the next four days.
 void drawWeather(const Data& d) {
   use(fBody, C_MUTED);
-  String head = "ПРОГНОЗ · " + upper(d.city.length() ? d.city : cfg.city);
+  String head = L("ПРОГНОЗ · ", "FORECAST · ", "WETTER · ", "TIEMPO · ") + upper(d.city.length() ? d.city : cfg.city);
   text(head, 20, 28);
   int lvl = topLevel(d);
   if (lvl) {
@@ -792,9 +863,9 @@ void drawWeather(const Data& d) {
   }
   if (!d.hasWeather) {
     use(fBody, C_FG);
-    text("Нет данных о погоде", 20, 110);
+    text(L("Нет данных о погоде", "No weather data", "Keine Wetterdaten", "Sin datos del tiempo"), 20, 110);
     use(fBody, C_MUTED);
-    auto l = wrap(d.error.length() ? d.error : String("Жду ответа AEMET"), 200, 3);
+    auto l = wrap(d.error.length() ? d.error : String(L("Жду ответа AEMET", "Waiting for AEMET", "Warte auf AEMET", "Esperando a AEMET")), 200, 3);
     int y = 134;
     for (auto& x : l) { text(x, 20, y); y += 18; }
     return;
@@ -802,7 +873,7 @@ void drawWeather(const Data& d) {
   weatherAnim(iconForce.length() ? iconForce : d.todayIcon, 60, 80, animMs());
 
   use(fBody, C_MUTED);
-  text("Сегодня", 118, 60);
+  text(L("Сегодня", "Today", "Heute", "Hoy"), 118, 60);
   use(fMid, C_FG);
   String mx = temp(d.max);
   text(mx, 116, 100);
@@ -811,25 +882,26 @@ void drawWeather(const Data& d) {
   text("/" + temp(d.min), x, 100);
 
   use(fBody, C_FG);
-  auto desc = wrap(d.todayDesc, 200, 1);
+  auto desc = wrap(skyName(d.todaySky), 200, 1);
   if (!desc.empty()) text(desc[0], 20, 144);
-  if (d.rainText.length()) {
+  String rain = rainLine(d);
+  if (rain.length()) {
     use(iSmall, C_RAIN);
     text(ICON_UMBRELLA, 20, 164);
     use(fBody, C_FG);
-    text(d.rainText, 40, 164);
+    text(rain, 40, 164);
   } else if (d.pop >= 0) {
     use(iSmall, C_MUTED);
     text(ICON_DROPLET, 20, 164);
     use(fBody, C_MUTED);
-    text("Осадки " + String(d.pop) + "%", 40, 164);
+    text(L("Осадки ", "Rain chance ", "Regenrisiko ", "Prob. lluvia ") + String(d.pop) + "%", 40, 164);
   }
 
   int n = min<int>(4, d.days.size());
   for (int i = 0; i < n; i++) {
     int cx = 20 + 200 * (2 * i + 1) / 8;
     use(fBody, C_MUTED);
-    text(d.days[i].d, cx, 190, textdatum_t::baseline_center);
+    text(DOW_CAP[cfg.lang][d.days[i].dow], cx, 190, textdatum_t::baseline_center);
     weatherIcon(d.days[i].icon, cx, 207, iMid, iSmall, 24);
     use(fBody, C_FG);
     String a = temp(d.days[i].max);
@@ -847,18 +919,18 @@ String ago(time_t ts) {
   time_t now = time(nullptr);
   long m = (now - ts) / 60;
   if (ts == 0 || now < 1700000000) return "";
-  if (m < 2) return "только что";
-  if (m < 60) return String(m) + " мин назад";
-  if (m < 24 * 60) return String(m / 60) + " ч назад";
-  return String(m / 1440) + " дн назад";
+  if (m < 2) return L("только что", "just now", "gerade eben", "ahora mismo");
+  long v = m < 60 ? m : m < 24 * 60 ? m / 60 : m / 1440;
+  const char* unit = m < 60 ? L(" мин", " min", " Min.", " min") : m < 24 * 60 ? L(" ч", " h", " Std.", " h") : L(" дн", " d", " T.", " d");
+  return L("", "", "vor ", "hace ") + String(v) + unit + L(" назад", " ago", "", "");
 }
 
 void drawNews(const Data& d) {
   use(fBody, C_MUTED);
-  text("ГЛАВНОЕ В МИРЕ", 20, 28);
+  text(L("НОВОСТИ", "NEWS", "NACHRICHTEN", "NOTICIAS"), 20, 28);
   if (d.news.empty()) {
     use(fBody, C_FG);
-    text("Новостей пока нет", 20, 110);
+    text(L("Новостей пока нет", "No news yet", "Noch keine Nachrichten", "Aún no hay noticias"), 20, 110);
     return;
   }
   const News& n = d.news[newsIdx % d.news.size()];
@@ -878,7 +950,7 @@ void drawNews(const Data& d) {
   text(foot, 20, 230);
 }
 
-// "до 18:00" for a running warning, "с 22:00 сб до 06:00 вс" for an upcoming one.
+// "until 18:00" for a running warning, "22:00 Sat – 06:00 Sun" for an upcoming one.
 String alertWhen(const Alert& a) {
   auto hm = [](time_t ts, bool withDay) {
     if (ts % 60 == 59) ts++;  // AEMET ends periods at hh:59:59
@@ -886,17 +958,17 @@ String alertWhen(const Alert& a) {
     localtime_r(&ts, &t);
     char b[8];
     snprintf(b, sizeof b, "%02d:%02d", t.tm_hour, t.tm_min);
-    return String(b) + (withDay ? String(" ") + DOW_SHORT[t.tm_wday] : String(""));
+    return String(b) + (withDay ? String(" ") + DOW_SHORT[cfg.lang][t.tm_wday] : String(""));
   };
   time_t now = time(nullptr);
   bool otherDay = isoDay(a.to - 1) != isoDay(now);
-  if (a.from <= now) return "до " + hm(a.to, otherDay);
-  return "с " + hm(a.from, isoDay(a.from) != isoDay(now)) + " до " + hm(a.to, otherDay);
+  if (a.from <= now) return L("до ", "until ", "bis ", "hasta ") + hm(a.to, otherDay);
+  return hm(a.from, isoDay(a.from) != isoDay(now)) + " – " + hm(a.to, otherDay);
 }
 
-// "1,0974", "60 783": comma decimals, thin-space thousands.
-String fmtNum(float v, int dec) {
-  char b[24];
+// "1,0974", "60 783" (ru, de, es) or "1.0974", "60,783" (en).
+String fmtNum(float v, int dec, bool group = true) {
+  char b[32];
   snprintf(b, sizeof b, "%.*f", dec, v);
   String s = b;
   int end = s.indexOf('.');
@@ -905,15 +977,21 @@ String fmtNum(float v, int dec) {
   for (int i = 0; i < end; i++) {
     out += s[i];
     int left = end - i - 1;
-    if (left > 0 && left % 3 == 0 && s[i] != '-') out += ' ';
+    if (group && left > 0 && left % 3 == 0 && s[i] != '-') out += cfg.lang == 1 ? ',' : ' ';
   }
-  if (end < (int)s.length()) out += "," + s.substring(end + 1);
+  if (end < (int)s.length()) out += (cfg.lang == 1 ? "." : ",") + s.substring(end + 1);
   return out;
+}
+
+bool ratesReady(const Data& d) {  // at least one row has a value
+  for (int n = 0, b, q; n < N_PAIRS; n++)
+    if (pairAt(cfg.pairs, n, b, q) && d.usd[b] > 0 && d.usd[q] > 0) return true;
+  return false;
 }
 
 void drawRates(const Data& d) {
   use(fBody, C_MUTED);
-  text("КУРСЫ", 20, 28);
+  text(L("КУРСЫ", "RATES", "KURSE", "DIVISAS"), 20, 28);
   if (d.ratesAt) {
     tm t;
     localtime_r(&d.ratesAt, &t);
@@ -922,32 +1000,42 @@ void drawRates(const Data& d) {
     text(b, 220, 28, textdatum_t::baseline_right);
   }
   rect(20, 38, 28, 3, C_ACCENT);
-  struct Row { const char* name; float v; int dec; };
-  Row rows[] = {{"EUR/USD", d.eurUsd, 4},
-                {"EUR/RUB", d.eurRub, 2},
-                {"USD/RUB", d.eurUsd > 0 ? d.eurRub / d.eurUsd : 0, 2},
-                {"BTC/USD", d.btcUsd, 0}};
-  for (int i = 0; i < 4; i++) {
-    int y = 84 + i * 46;
-    bool chg = i == 3 && !isnan(d.btcChg);
+  int row = 0;
+  for (int n = 0; n < N_PAIRS; n++) {
+    int b, q;
+    if (!pairAt(cfg.pairs, n, b, q)) continue;
+    int y = 84 + row * 46;
+    if (row++) rect(20, y - 29, 200, 1, C_TRACK);
+    bool ok = d.usd[b] > 0 && d.usd[q] > 0;
+    // The 24 h change is known against the dollar only.
+    bool chg = ok && CUR[b].gecko && !strcmp(CUR[q].code, "USD") && !isnan(d.chg[b]);
+    String name = String(CUR[b].code) + "/" + CUR[q].code;
     use(fBody, C_MUTED);
-    text(rows[i].name, 20, chg ? y - 10 : y - 2);
-    int labelEnd = 20 + width(rows[i].name) + 3;
+    text(name, 20, chg ? y - 10 : y - 2);
+    int labelEnd = 20 + width(name) + 3;
     if (chg) {
-      use(fBody, d.btcChg >= 0 ? 0x4CD07D : 0xFF5A52);
-      text((d.btcChg >= 0 ? "+" : "") + fmtNum(d.btcChg, 1) + "%", 20, y + 7);
+      use(fBody, d.chg[b] >= 0 ? 0x4CD07D : 0xFF5A52);
+      text((d.chg[b] >= 0 ? "+" : "") + fmtNum(d.chg[b], 1) + "%", 20, y + 7);
     }
-    if (rows[i].v > 0) {
-      String v = fmtNum(rows[i].v, rows[i].dec);
+    if (ok) {
+      float v = d.usd[b] / d.usd[q];
+      int dec = v >= 1000 ? 0 : v >= 10 ? 2 : v >= 0.01f ? 4 : 6;
+      String s = fmtNum(v, dec);
       use(fMid, C_FG);
-      if (220 - width(v) < labelEnd) v.replace(" ", "");      // drop the thousands gap first
-      if (220 - width(v) < labelEnd) use(fH1, C_FG);  // e.g. BTC above 100 000
-      text(v, 220, y + 4, textdatum_t::baseline_right);
+      if (220 - width(s) < labelEnd) s = fmtNum(v, dec, false);  // drop the thousands gap first
+      if (220 - width(s) < labelEnd) {                           // e.g. BTC above 100 000
+        s = fmtNum(v, dec);
+        use(fH1, C_FG);
+      }
+      text(s, 220, y + 4, textdatum_t::baseline_right);
     } else {
       use(fBody, C_MUTED);
-      text("—", 220, y - 6, textdatum_t::baseline_right);
+      text("—", 220, y - 2, textdatum_t::baseline_right);
     }
-    if (i < 3) rect(20, y + 17, 200, 1, C_TRACK);
+  }
+  if (!row) {
+    use(fBody, C_FG);
+    text(L("Пары не выбраны", "No pairs selected", "Keine Paare gewählt", "Sin pares elegidos"), 20, 110);
   }
 }
 
@@ -956,10 +1044,10 @@ void drawAlert(const Data& d) {
   time_t now = time(nullptr);
   for (auto& a : d.alerts) if (now < 1700000000 || a.to > now) list.push_back(&a);
   use(fBody, C_MUTED);
-  text("ПРЕДУПРЕЖДЕНИЕ", 20, 28);
+  text(L("ПРЕДУПРЕЖДЕНИЕ", "WARNING", "WARNUNG", "AVISO"), 20, 28);
   if (list.empty()) {
     use(fBody, C_FG);
-    text("Предупреждений нет", 20, 110);
+    text(L("Предупреждений нет", "No warnings", "Keine Warnungen", "Sin avisos"), 20, 110);
     return;
   }
   const Alert& a = *list[alertIdx % list.size()];
@@ -969,27 +1057,27 @@ void drawAlert(const Data& d) {
   // Headline only: icon, what, level, when.
   glyph(iBig, ICON_ALERT, 120, 96, col);
   use(fH1, C_FG);
-  auto ph = wrap(a.ph, 200, 1);
+  auto ph = wrap(phenomenon(a.code, a.ph), 220, 1);
   if (!ph.empty()) text(ph[0], 120, 162, textdatum_t::baseline_center);
   use(fBody, col);
-  text(LEVEL_NAME[a.lvl], 120, 188, textdatum_t::baseline_center);
+  text(LEVEL_NAME[cfg.lang][a.lvl], 120, 188, textdatum_t::baseline_center);
   use(fBody, C_MUTED);
   text(alertWhen(a), 120, 212, textdatum_t::baseline_center);
 }
 
 void drawSetup() {
   use(fH1, C_FG);
-  text("Настройка Wi-Fi", 20, 50);
+  text(L("Настройка Wi-Fi", "Wi-Fi setup", "WLAN einrichten", "Configurar Wi-Fi"), 20, 50);
   use(fBody, C_MUTED);
-  text("Подключитесь к сети", 20, 82);
+  text(L("Подключитесь к сети", "Connect to the network", "Mit dem WLAN verbinden", "Conéctese a la red"), 20, 82);
   use(fBody, C_FG);
   text(AP_NAME, 20, 103);
   use(fBody, C_MUTED);
-  text("Пароль", 20, 132);
+  text(L("Пароль", "Password", "Passwort", "Contraseña"), 20, 132);
   use(fBody, C_ACCENT);
   text(apPassword(), 20, 153);
   use(fBody, C_MUTED);
-  text("и откройте в браузере", 20, 184);
+  text(L("и откройте в браузере", "and open in a browser", "und im Browser öffnen", "y abra en el navegador"), 20, 184);
   use(fBody, C_FG);
   text("192.168.4.1", 20, 205);
 }
@@ -1002,7 +1090,8 @@ void drawHold() {
   rect(0, 176, 240, 64, bgAt(176));
   use(fBody, C_FG);
   int left = held >= 10000 ? 0 : (10999 - held) / 1000;
-  text(left ? "Сброс сети через " + String(left) + " с" : String("Сбрасываю сеть…"), 120, 204, textdatum_t::baseline_center);
+  text(left ? L("Сброс сети через ", "Network reset in ", "Netz-Reset in ", "Reinicio de red en ") + String(left) + L(" с", " s", " s", " s")
+            : String(L("Сбрасываю сеть…", "Resetting network…", "Netz wird zurückgesetzt…", "Reiniciando la red…")), 120, 204, textdatum_t::baseline_center);
   rect(30, 216, 180, 3, C_TRACK);
   rect(30, 216, 180 * min<uint32_t>(held, 10000) / 10000, 3, C_ACCENT);
 }
@@ -1010,32 +1099,34 @@ void drawHold() {
 // Where to find the clock: shown for a while after boot and on a long touch.
 void drawInfo() {
   use(fBody, C_MUTED);
-  text("ПОДКЛЮЧЕНИЕ", 20, 28);
+  text(L("ПОДКЛЮЧЕНИЕ", "CONNECTION", "VERBINDUNG", "CONEXIÓN"), 20, 28);
   rect(20, 38, 28, 3, C_ACCENT);
   bool up = WiFi.status() == WL_CONNECTED;
   if (!up) {
     use(fH1, C_FG);
-    text("Нет Wi-Fi", 20, 80);
+    text(L("Нет Wi-Fi", "No Wi-Fi", "Kein WLAN", "Sin Wi-Fi"), 20, 80);
     use(fBody, C_MUTED);
-    text("Сеть " + (cfg.ssid.length() ? cfg.ssid : String("не задана")), 20, 108);
-    text("Часы переподключаются", 20, 150);
-    text("сами. Точка настройки", 20, 178);
-    text("включается, если сети", 20, 198);
-    text("нет при загрузке.", 20, 218);
+    text(cfg.ssid.length() ? cfg.ssid : String(L("Сеть не задана", "No network set", "Kein Netz gespeichert", "Red no configurada")), 20, 108);
+    const char* help = L("Часы переподключаются сами. Точка настройки включается, если сети нет при загрузке.",
+                         "The clock keeps reconnecting. Its setup hotspot starts if there is no network at power-up.",
+                         "Die Uhr verbindet sich selbst neu. Ohne Netz beim Einschalten startet ihr Setup-WLAN.",
+                         "El reloj se reconecta solo. Si no hay red al encenderlo, crea su red de configuración.");
+    int y = 144;
+    for (auto& l : wrap(help, 200, 5)) { text(l, 20, y); y += 20; }
     return;
   }
   use(fBody, C_MUTED);
-  text("Откройте в браузере", 20, 72);
+  text(L("Откройте в браузере", "Open in a browser", "Im Browser öffnen", "Abra en el navegador"), 20, 72);
   use(fH1, C_ACCENT);
   text(WiFi.localIP().toString(), 20, 100);
   use(fBody, C_FG);
-  text("или " + cfg.hostname + ".local", 20, 124);
+  text(L("или ", "or ", "oder ", "o ") + cfg.hostname + ".local", 20, 124);
   use(fBody, C_MUTED);
   text("Wi-Fi", 20, 162);
   use(fBody, C_FG);
   text(WiFi.SSID(), 20, 183);
   use(fBody, C_MUTED);
-  text(String(WiFi.RSSI()) + " dBm · прошивка " FW_VERSION, 20, 212);
+  text(String(WiFi.RSSI()) + " dBm · v" FW_VERSION, 20, 212);
 }
 
 bool showSetup() { return apMode && wifiStarted && (forceAp || WiFi.status() != WL_CONNECTED); }
@@ -1170,6 +1261,11 @@ void drawScreen(bool setup) {
 void refreshView() {
   std::lock_guard<std::mutex> lock(dataMutex);
   view = data;
+  // Do not pass off old readings as current ones when AEMET has been unreachable for hours.
+  time_t now = time(nullptr);
+  if (view.tAt && now - view.tAt > 3 * 3600) { view.tAt = 0; view.hum = -1; }
+  if (view.rainAt && now - view.rainAt > 3 * 3600) { view.rainMode = 0; view.icon = view.todayIcon; }
+  if (view.hasWeather && now - view.fetchedAt > 8 * 3600) view.hasWeather = false;
 }
 
 uint32_t frameMs = 0;  // last full-frame render time
@@ -1202,15 +1298,44 @@ void renderAnim() {
 }
 
 // Stream what is on screen as a 24-bit BMP (top-down), strip by strip.
+extern WebServer web;
+// Long answers go out in small pieces and only while the socket has room. A blocking send to a client
+// with a bad connection would freeze the screen and, after 30 s, trip the watchdog.
+uint32_t outDeadline = 0;
+bool outAlive = false;
+void outBegin(uint32_t maxMs) { outDeadline = millis() + maxMs; outAlive = true; }
+bool outSend(WebServer& srv, const char* p, size_t n) {
+  int fd = srv.client().fd();
+  while (outAlive && n) {
+    esp_task_wdt_reset();
+    fd_set w;
+    FD_ZERO(&w);
+    if (fd >= 0) FD_SET(fd, &w);
+    timeval tv = {0, 100000};
+    int res = fd < 0 ? -1 : select(fd + 1, nullptr, &w, nullptr, &tv);
+    if (res < 0 || (int32_t)(millis() - outDeadline) > 0) {
+      if (fd >= 0) shutdown(fd, SHUT_RDWR);
+      outAlive = false;
+      break;
+    }
+    if (!res) continue;
+    size_t k = min(n, (size_t)1400);
+    srv.sendContent(p, k);
+    p += k;
+    n -= k;
+  }
+  return outAlive;
+}
+
 void sendScreenshot(WebServer& srv, bool setup, bool demo) {
   refreshView();
   if (demo) {
     time_t now = time(nullptr);
-    view.rainText = "Дождь с ~14:00";
-    view.hol.insert(view.hol.begin(), Holiday{isoDay(now + 86400), "День Конституции"});
+    view.rainMode = 1; view.rainKind = "rain"; view.rainHour = "14";
+    if (web.arg("hol") != "0") view.hol.insert(view.hol.begin(), Holiday{isoDay(now + 86400), 11});
     if (view.alerts.empty()) {
       Alert a;
-      a.lvl = 2; a.ph = "Волнение моря"; a.txt = "Западный ветер 62–74 км/ч, волны 4–5 м.";
+      a.lvl = 2; a.code = "CO";
       a.from = now - 600; a.to = now + 7 * 3600;
       view.alerts.push_back(a);
     }
@@ -1224,7 +1349,8 @@ void sendScreenshot(WebServer& srv, bool setup, bool demo) {
   hdr[26] = 1; hdr[28] = 24; put32(34, imgBytes);
   srv.setContentLength(54 + imgBytes);
   srv.send(200, "image/bmp", "");
-  srv.sendContent((const char*)hdr, 54);
+  outBegin(12000);
+  outSend(srv, (const char*)hdr, 54);
   std::vector<uint8_t> row(rowBytes);
   uint32_t ms = animMs();
   for (oy = 0; oy < 240; oy += stripH) {
@@ -1235,8 +1361,7 @@ void sendScreenshot(WebServer& srv, bool setup, bool demo) {
         auto c = strip.readPixelRGB(x, y);
         row[x * 3] = c.B8(); row[x * 3 + 1] = c.G8(); row[x * 3 + 2] = c.R8();
       }
-      srv.sendContent((const char*)row.data(), rowBytes);
-      esp_task_wdt_reset();
+      if (!outSend(srv, (const char*)row.data(), rowBytes)) return;
     }
   }
 }
@@ -1254,13 +1379,10 @@ Screen screenOf(char c) {
 char letterOf(Screen s) { return s == S_WEATHER ? 'W' : s == S_ALERT ? 'A' : s == S_NEWS ? 'N' : s == S_RATES ? 'R' : 'C'; }
 
 void nextScreen() {
-  {
-    std::lock_guard<std::mutex> lock(dataMutex);
-    view = data;
-  }
+  refreshView();
   bool hasNews = !view.news.empty();
   int nAlerts = activeAlerts(view);
-  bool ratesOk = view.eurUsd > 0 || view.btcUsd > 0;
+  bool ratesOk = ratesReady(view);
   auto stamp = [] { screenSince = millis(); screenGen++; };
   // Screens with several pages first.
   if (screen == S_ALERT && ++alertIdx < nAlerts) { stamp(); return; }
@@ -1318,19 +1440,21 @@ uint32_t previewUntil = 0;
 
 int targetBri() {
   int pct = isNight() && !nightAwake() ? cfg.briNight : cfg.briDay;
-  if (previewPct >= 0 && (int32_t)(previewUntil - millis()) > 0) pct = previewPct;
+  if (previewPct >= 0 && (int32_t)(previewUntil - millis()) <= 0) previewPct = -1;  // over, forget it
+  if (previewPct >= 0) pct = previewPct;
   return constrain(pct, 0, 100) * 255 / 100;
 }
 void applyBrightness() { setBri(targetBri()); }
 
 // Screen change: draw the new screen straight over the old one, backlight stays on.
 void transition() {
+  animRebase();
   render();
   applyBrightness();
 }
 
 // ---------- Touch pad ----------
-uint16_t touchBase = 0;
+float touchBase = 0;  // untouched level, follows slow drift both ways
 uint32_t touchDownAt = 0;
 bool touchDown = false, longFired = false, resetFired = false;
 uint32_t holdMs() { return touchDown ? millis() - touchDownAt : 0; }
@@ -1348,13 +1472,13 @@ void networkReset() {
 void touchInit() {
   uint32_t sum = 0;
   for (int i = 0; i < 16; i++) { sum += touchRead(PIN_TOUCH); delay(5); }
-  touchBase = sum / 16;
+  touchBase = sum / 16.f;
 }
 
 void touchPoll() {
-  if (!touchBase) return;
+  if (touchBase < 1) return;
   uint16_t v = touchRead(PIN_TOUCH);
-  bool pressed = v < touchBase * 85 / 100;
+  bool pressed = v < touchBase * 0.85f;
   if (pressed && !touchDown) { touchDown = true; longFired = false; resetFired = false; touchDownAt = millis(); }
   if (pressed && touchDown && !resetFired && millis() - touchDownAt > 10000) {
     resetFired = true;
@@ -1369,11 +1493,11 @@ void touchPoll() {
   if (!pressed && touchDown) {
     touchDown = false;
     if (!longFired && millis() - touchDownAt > 40) {
-      if (nightMode()) { nightWakeUntil = millis() + 60000; goScreen(S_WEATHER); }  // wake for a minute
-      else nextScreen();
+      if (nightMode()) nightWakeUntil = (millis() + 60000) | 1;  // wake for a minute
+      nextScreen();
     }
   }
-  if (!pressed && !touchDown && v > touchBase) touchBase = (touchBase * 31 + v) / 32;  // slow drift
+  if (!pressed && !touchDown) touchBase += (v - touchBase) / 256;
 }
 
 // ---------- Web UI ----------
@@ -1396,14 +1520,16 @@ String esc(const String& s) {
   return o;
 }
 
-const char PAGE_HEAD[] PROGMEM = R"(<!doctype html><html lang="ru"><head><meta charset="utf-8">
+const char PAGE_HEAD[] PROGMEM = R"(<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>SmallTV Graphite</title><style>
 body{font-family:system-ui,sans-serif;background:#000;color:#f2f2f2;max-width:520px;margin:0 auto;padding:16px}
 h1{font-weight:300;font-size:26px}h2{font-weight:500;font-size:15px;color:#ff8a3d;margin-top:26px}
 label{display:block;font-size:13px;color:#9a9a9a;margin:12px 0 4px}
 input{width:100%;box-sizing:border-box;background:#141414;color:#f2f2f2;border:1px solid #333;border-radius:8px;padding:9px}
 .row{display:flex;gap:10px}.row>div{flex:1}button{margin-top:18px;background:#ff8a3d;color:#000;border:0;border-radius:8px;padding:10px 18px;font-size:15px}
-.muted{color:#7a7a7a;font-size:13px}a{color:#ff8a3d}
+.lang a{margin-right:14px;color:#9a9a9a;text-decoration:none}.lang a.on{color:#ff8a3d}
+.pair{display:flex;align-items:center;gap:8px;margin-top:6px}
+.muted{color:#8a8a8a;font-size:13px}a{color:#ff8a3d}
 button.sec{background:#222;color:#f2f2f2;margin-top:8px}
 button.net{display:block;width:100%;text-align:left;background:#141414;color:#f2f2f2;margin-top:6px;padding:9px}
 .rng{padding:0;accent-color:#ff8a3d}label.chk{color:#f2f2f2;font-size:14px;margin-top:16px}.sw{display:flex;flex-wrap:wrap;gap:6px}
@@ -1421,154 +1547,234 @@ void field(String& h, const char* label, const char* name, const String& value, 
 }
 void numField(String& h, const char* label, const char* name, int value) { field(h, label, name, String(value), "number"); }
 
+const char* const LANG_NAME[] = {"Русский", "English", "Deutsch", "Español"};
+
+// The page is built in pieces: as one string it would need a 25 KB block, which a TLS fetch running at
+// the same time may not leave free.
 void handleRoot() {
   if (!authed()) return;
-  String h = FPSTR(PAGE_HEAD);
-  h += "<h1>SmallTV Graphite</h1><p class=muted>Прошивка " FW_VERSION " · IP " + WiFi.localIP().toString() +
-       " · Wi-Fi " + esc(WiFi.SSID()) + " " + String(WiFi.RSSI()) + " dBm<br>";
+  std::vector<String> parts;
+  parts.reserve(24);
+  String h;
+  h.reserve(4096);
+  auto flush = [&] { if (h.length()) parts.push_back(h); h = ""; };
+  auto check = [&](const char* name, bool on, const char* label) {
+    h += String("<label class=chk><input type=checkbox name=") + name + " value=1" + (on ? " checked" : "") + "> " + label + "</label>";
+  };
+  auto note = [&](const char* s) { h += String("<p class=muted>") + s + "</p>"; };
+  auto head = [&](const char* s) { flush(); h += String("<h2>") + s + "</h2>"; };
+
+  h += "<div class=lang>";
+  for (int i = 0; i < 4; i++) h += String("<a href=/lang?v=") + i + (i == cfg.lang ? " class=on>" : ">") + LANG_NAME[i] + "</a>";
+  h += String("</div><h1>SmallTV Graphite</h1><p class=muted>") + L("Прошивка ", "Firmware ", "Firmware ", "Firmware ") + FW_VERSION " · IP " +
+       WiFi.localIP().toString() + " · Wi-Fi " + esc(WiFi.SSID()) + " " + String(WiFi.RSSI()) + " dBm<br>";
+  size_t nNews;
   {
     std::lock_guard<std::mutex> lock(dataMutex);
-    h += data.fetchedAt ? "Данные обновлены " + ago(data.fetchedAt) : String("Данных ещё нет");
-    if (data.error.length()) h += " · ошибка: " + esc(data.error);
+    nNews = data.news.size();
+    h += data.fetchedAt ? L("Погода обновлена: ", "Weather updated: ", "Wetter aktualisiert: ", "Tiempo actualizado: ") + ago(data.fetchedAt)
+                        : String(L("Погоды ещё нет", "No weather yet", "Noch kein Wetter", "Aún sin datos del tiempo"));
+    if (data.error.length()) h += L(" · ошибка: ", " · error: ", " · Fehler: ", " · error: ") + esc(data.error);
   }
-  if (otaPending) h += "<br>Новая прошивка ещё не подтверждена: при сбое вернётся предыдущая.";
-  h += "</p><form method=post action=/save onsubmit=so()>";
-  h += "<input type=hidden name=form value=1>";
-  h += "<h2>Погода AEMET</h2>";
-  h += String("<label>Ключ API AEMET (") + (cfg.aemetKey.length() ? "задан, " : "") +
-       "пусто — не менять; выдают бесплатно на opendata.aemet.es)</label><input type=password name=akey value=\"\">";
-  field(h, "Город (как подписывать)", "city", cfg.city);
+  if (otaPending && !otaValidated)
+    h += String("<br>") + L("Новая прошивка ещё не подтверждена: при сбое вернётся предыдущая.",
+                            "The new firmware is not confirmed yet: if it fails, the previous one comes back.",
+                            "Die neue Firmware ist noch nicht bestätigt: Bei einem Fehler kehrt die vorherige zurück.",
+                            "El nuevo firmware aún no está confirmado: si falla, vuelve el anterior.");
+  h += "</p><form method=post action=/save onsubmit=so()><input type=hidden name=form value=1>";
+
+  head(L("Погода AEMET", "AEMET weather", "Wetter (AEMET)", "El tiempo (AEMET)"));
+  h += String("<label>") + L("Ключ API AEMET (", "AEMET API key (", "AEMET-API-Schlüssel (", "Clave API de AEMET (") +
+       (cfg.aemetKey.length() ? L("задан, пусто — не менять", "set, leave empty to keep", "gesetzt, leer lassen = behalten", "guardada, vacío = no cambiar")
+                              : L("не задан", "not set", "nicht gesetzt", "sin configurar")) +
+       L("; выдают бесплатно на opendata.aemet.es)", "; free at opendata.aemet.es)", "; kostenlos auf opendata.aemet.es)", "; gratis en opendata.aemet.es)") +
+       "</label><input type=password name=akey value=\"\">";
+  field(h, L("Город (как подписывать)", "Town (label on the screen)", "Ort (Anzeigename)", "Localidad (nombre en pantalla)"), "city", cfg.city);
   h += "<div class=row><div>";
-  field(h, "Код муниципалитета", "amun", cfg.aemetMun);
+  field(h, L("Код муниципалитета", "Municipality code", "Gemeindecode", "Código de municipio"), "amun", cfg.aemetMun);
   h += "</div><div>";
-  field(h, "Метеостанция", "asta", cfg.aemetStation);
+  field(h, L("Метеостанция", "Weather station", "Wetterstation", "Estación"), "asta", cfg.aemetStation);
   h += "</div></div><div class=row><div>";
-  field(h, "Область предупреждений", "aarea", cfg.alertArea);
+  field(h, L("Область предупреждений", "Warning area", "Warngebiet", "Área de avisos"), "aarea", cfg.alertArea);
   h += "</div><div>";
-  field(h, "Зона предупреждений", "azone", cfg.alertZone);
-  h += "</div></div><p class=muted>Хихон: муниципалитет 33024, станция 1208H (Musel), область 63 (Астурия), "
-       "зона 633302 (восточное побережье).</p>";
-  h += "<h2>Новости</h2><p class=muted>Заголовки из выбранных лент чередуются, сначала свежие.</p><div class=feeds>";
-  {
-    const char* group = "";
-    for (int i = 0; i < N_FEEDS; i++) {
-      if (strcmp(group, FEEDS[i].group)) { group = FEEDS[i].group; h += String("<div class=grp>") + group + "</div>"; }
-      h += String("<label class=chk><input type=checkbox name=nf") + i + " value=1" + (cfg.newsMask & (1UL << i) ? " checked" : "") +
-           "> " + FEEDS[i].src + "</label>";
+  field(h, L("Зона предупреждений", "Warning zone", "Warnzone", "Zona de avisos"), "azone", cfg.alertZone);
+  h += "</div></div>";
+  note(L("Хихон: муниципалитет 33024, станция 1208H (Musel), область 63 (Астурия), зона 633302 (восточное побережье).",
+         "Gijón: municipality 33024, station 1208H (Musel), area 63 (Asturias), zone 633302 (eastern coast).",
+         "Gijón: Gemeinde 33024, Station 1208H (Musel), Gebiet 63 (Asturien), Zone 633302 (Ostküste).",
+         "Gijón: municipio 33024, estación 1208H (Musel), área 63 (Asturias), zona 633302 (litoral oriental)."));
+
+  head(L("Новости", "News", "Nachrichten", "Noticias"));
+  note(L("Заголовки из выбранных лент чередуются, сначала свежие.", "Headlines from the chosen feeds alternate, newest first.",
+         "Schlagzeilen der gewählten Feeds wechseln sich ab, neueste zuerst.", "Los titulares de las fuentes elegidas se alternan, primero los más recientes."));
+  h += "<div class=feeds>";
+  for (int pass = 0; pass < 2; pass++)  // the interface language first
+    for (int g = 0; g < N_GROUPS; g++) {
+      if ((FEED_GROUP_LANG[g] == cfg.lang) != (pass == 0)) continue;
+      h += String("<div class=grp>") + FEED_GROUPS[g] + "</div>";
+      for (int i = 0; i < N_FEEDS; i++)
+        if (FEEDS[i].group == g) check(("nf" + String(i)).c_str(), cfg.newsMask & (1UL << i), FEEDS[i].src);
     }
-  }
   h += "</div><div class=row><div style=\"flex:1\">";
-  field(h, "Своя лента: название", "nname", cfg.ownFeedName);
+  field(h, L("Своя лента: название", "Own feed: name", "Eigener Feed: Name", "Fuente propia: nombre"), "nname", cfg.ownFeedName);
   h += "</div><div style=\"flex:2\">";
-  field(h, "Адрес RSS", "nurl", cfg.ownFeedUrl);
-  h += "</div></div><label>Обновлять новости</label><select name=nint>";
-  for (int m : {10, 15, 30, 60, 120, 180}) {
-    h += String("<option value=") + m + (cfg.newsEvery == m ? " selected" : "") + ">" +
-         (m < 60 ? "каждые " + String(m) + " мин" : m == 60 ? String("каждый час") : "каждые " + String(m / 60) + " ч") + "</option>";
-  }
-  h += "</select>";
-  {
-    std::lock_guard<std::mutex> lock(dataMutex);
-    if (data.news.size()) h += "<p class=muted>Сейчас загружено заголовков: " + String(data.news.size()) + ".</p>";
-  }
-  h += "<h2>Экраны</h2><p class=muted>Порядок показа (стрелками), включение и секунды на экране. "
-       "Предупреждения, новости и курсы пропускаются, если показывать нечего.</p><div id=ord>";
+  field(h, L("Адрес RSS (UTF-8)", "RSS address (UTF-8)", "RSS-Adresse (UTF-8)", "Dirección RSS (UTF-8)"), "nurl", cfg.ownFeedUrl);
+  h += String("</div></div><label>") + L("Обновлять новости", "Refresh news", "Nachrichten aktualisieren", "Actualizar noticias") + "</label><select name=nint>";
+  for (int m : {10, 15, 30, 60, 120, 180})
+    h += String("<option value=") + m + (cfg.newsEvery == m ? " selected" : "") + ">" + L("каждые ", "every ", "alle ", "cada ") +
+         (m < 60 ? String(m) + L(" мин", " min", " Min.", " min") : String(m / 60) + L(" ч", " h", " Std.", " h")) + "</option>";
+  h += String("</select><p class=muted>") + L("Загружено заголовков: ", "Headlines loaded: ", "Geladene Schlagzeilen: ", "Titulares cargados: ") + String(nNews) + "</p>";
+
+  head(L("Экраны", "Screens", "Anzeigen", "Pantallas"));
+  note(L("Порядок показа (стрелками), включение и секунды на экране. Предупреждения, новости и курсы пропускаются, если показывать нечего.",
+         "Order (arrows), on/off and seconds on screen. Warnings, news and rates are skipped when there is nothing to show.",
+         "Reihenfolge (Pfeile), an/aus und Sekunden. Warnungen, Nachrichten und Kurse werden übersprungen, wenn es nichts zu zeigen gibt.",
+         "Orden (flechas), activar y segundos. Los avisos, las noticias y las divisas se omiten si no hay nada que mostrar."));
+  h += "<div id=ord>";
   for (char c : cfg.order) {
     char u = toupper(c);
-    const char* name = u == 'C' ? "Часы" : u == 'W' ? "Прогноз погоды" : u == 'A' ? "Предупреждения AEMET"
-                     : u == 'N' ? "Новости, на заголовок" : "Курсы валют и BTC";
-    const char* field = u == 'C' ? "tclk" : u == 'W' ? "twx" : u == 'A' ? "tal" : u == 'N' ? "tnews" : "trts";
+    const char* name = u == 'C' ? L("Часы", "Clock", "Uhr", "Reloj")
+                     : u == 'W' ? L("Прогноз погоды", "Weather forecast", "Wettervorhersage", "Previsión del tiempo")
+                     : u == 'A' ? L("Предупреждения AEMET", "AEMET warnings", "AEMET-Warnungen", "Avisos de AEMET")
+                     : u == 'N' ? L("Новости, на заголовок", "News, per headline", "Nachrichten, je Schlagzeile", "Noticias, por titular")
+                                : L("Курсы валют", "Exchange rates", "Wechselkurse", "Divisas");
+    const char* fld = u == 'C' ? "tclk" : u == 'W' ? "twx" : u == 'A' ? "tal" : u == 'N' ? "tnews" : "trts";
     int sec = u == 'C' ? cfg.secClock : u == 'W' ? cfg.secWeather : u == 'A' ? cfg.secAlert : u == 'N' ? cfg.secNews : cfg.secRates;
     h += String("<div class=sr data-k=") + u + "><label class=chk><input type=checkbox class=en" + (isupper((unsigned char)c) ? " checked" : "") +
-         (u == 'C' ? " disabled" : "") + "> " + name + "</label><input type=number name=" + field + " value=" + sec +
-         " min=3 max=3600 title=\"секунд\"><button type=button onclick=mv(this,-1)>↑</button><button type=button onclick=mv(this,1)>↓</button></div>";
+         (u == 'C' ? " disabled" : "") + "> " + name + "</label><input type=number name=" + fld + " value=" + sec +
+         " min=3 max=3600><button type=button onclick=mv(this,-1)>↑</button><button type=button onclick=mv(this,1)>↓</button></div>";
   }
   h += "</div><input type=hidden name=ord id=ordv value=\"" + cfg.order + "\"><div class=row><div>";
-  numField(h, "Новостей за круг", "nnews", cfg.newsPerCycle);
+  numField(h, L("Новостей за круг", "Headlines per round", "Schlagzeilen pro Runde", "Titulares por vuelta"), "nnews", cfg.newsPerCycle);
   h += "</div><div></div></div>";
-  h += "<h2>Время</h2>";
+
+  head(L("Курсы валют", "Exchange rates", "Wechselkurse", "Divisas"));
+  note(L("До четырёх пар. Криптовалюты обновляются раз в 5 минут, остальные курсы — раз в день.",
+         "Up to four pairs. Crypto is refreshed every 5 minutes, other rates change once a day.",
+         "Bis zu vier Paare. Krypto wird alle 5 Minuten aktualisiert, andere Kurse ändern sich einmal täglich.",
+         "Hasta cuatro pares. Las criptomonedas se actualizan cada 5 minutos; el resto, una vez al día."));
+  for (int n = 0; n < N_PAIRS; n++) {
+    int b, q;
+    if (!pairAt(cfg.pairs, n, b, q)) b = q = -1;
+    h += "<div class=pair>";
+    for (int side = 0; side < 2; side++) {
+      int cur = side ? q : b;
+      h += String(side ? "<span>/</span>" : "") + "<select name=p" + (side ? "q" : "b") + n + "><option value=\"\">—</option>";
+      for (int i = 0; i < N_CUR; i++) h += String("<option") + (i == cur ? " selected>" : ">") + CUR[i].code + "</option>";
+      h += "</select>";
+    }
+    h += "</div>";
+    flush();
+  }
+
+  head(L("Время", "Time", "Zeit", "Hora"));
   {
     tm t;
-    char now[48] = "время ещё не получено";
+    char now[32] = "—";
     if (timeValid(t)) strftime(now, sizeof now, "%H:%M, %d.%m.%Y", &t);
-    h += String("<p class=muted>Сейчас на часах: ") + now + "</p>";
+    h += String("<p class=muted>") + L("Сейчас на часах: ", "The clock shows: ", "Die Uhr zeigt: ", "El reloj marca: ") + now + "</p>";
   }
-  static const char* const TZS[][2] = {
-    {"Испания, Франция, Германия, Италия (CET)", "CET-1CEST,M3.5.0,M10.5.0/3"},
-    {"Канары, Португалия, Великобритания (WET)", "WET0WEST,M3.5.0/1,M10.5.0"},
-    {"Украина, Латвия, Литва, Эстония, Финляндия (EET)", "EET-2EEST,M3.5.0/3,M10.5.0/4"},
-    {"Калининград (UTC+2)", "<+02>-2"},
-    {"Москва, Минск, Стамбул (UTC+3)", "<+03>-3"},
-    {"Самара, Баку, Тбилиси, Ереван (UTC+4)", "<+04>-4"},
-    {"Екатеринбург, Ташкент, Алматы (UTC+5)", "<+05>-5"},
-    {"Омск (UTC+6)", "<+06>-6"},
-    {"Новосибирск, Красноярск (UTC+7)", "<+07>-7"},
-    {"Иркутск (UTC+8)", "<+08>-8"},
-    {"Якутск (UTC+9)", "<+09>-9"},
-    {"Владивосток (UTC+10)", "<+10>-10"},
-    {"Магадан (UTC+11)", "<+11>-11"},
-    {"Камчатка (UTC+12)", "<+12>-12"},
+  const char* const TZS[][2] = {
+    {L("Испания, Франция, Германия, Италия (CET)", "Spain, France, Germany, Italy (CET)", "Deutschland, Spanien, Frankreich, Italien (MEZ)", "España, Francia, Alemania, Italia (CET)"), "CET-1CEST,M3.5.0,M10.5.0/3"},
+    {L("Канары, Португалия, Великобритания (WET)", "United Kingdom, Portugal, Canary Islands (WET)", "Großbritannien, Portugal, Kanaren (WEZ)", "Canarias, Portugal, Reino Unido (WET)"), "WET0WEST,M3.5.0/1,M10.5.0"},
+    {L("Украина, Балтия, Финляндия, Греция (EET)", "Ukraine, Baltics, Finland, Greece (EET)", "Ukraine, Baltikum, Finnland, Griechenland (OEZ)", "Ucrania, países bálticos, Finlandia, Grecia (EET)"), "EET-2EEST,M3.5.0/3,M10.5.0/4"},
+    {L("Калининград (UTC+2)", "Kaliningrad (UTC+2)", "Kaliningrad (UTC+2)", "Kaliningrado (UTC+2)"), "<+02>-2"},
+    {L("Москва, Минск, Стамбул (UTC+3)", "Moscow, Minsk, Istanbul (UTC+3)", "Moskau, Minsk, Istanbul (UTC+3)", "Moscú, Minsk, Estambul (UTC+3)"), "<+03>-3"},
+    {L("Самара, Баку, Тбилиси, Ереван (UTC+4)", "Samara, Baku, Tbilisi, Yerevan (UTC+4)", "Samara, Baku, Tiflis, Jerewan (UTC+4)", "Samara, Bakú, Tiflis, Ereván (UTC+4)"), "<+04>-4"},
+    {L("Екатеринбург, Ташкент, Алматы (UTC+5)", "Yekaterinburg, Tashkent, Almaty (UTC+5)", "Jekaterinburg, Taschkent, Almaty (UTC+5)", "Ekaterimburgo, Taskent, Almaty (UTC+5)"), "<+05>-5"},
+    {L("Омск (UTC+6)", "Omsk (UTC+6)", "Omsk (UTC+6)", "Omsk (UTC+6)"), "<+06>-6"},
+    {L("Новосибирск, Красноярск (UTC+7)", "Novosibirsk, Krasnoyarsk (UTC+7)", "Nowosibirsk, Krasnojarsk (UTC+7)", "Novosibirsk, Krasnoyarsk (UTC+7)"), "<+07>-7"},
+    {L("Иркутск (UTC+8)", "Irkutsk (UTC+8)", "Irkutsk (UTC+8)", "Irkutsk (UTC+8)"), "<+08>-8"},
+    {L("Якутск (UTC+9)", "Yakutsk (UTC+9)", "Jakutsk (UTC+9)", "Yakutsk (UTC+9)"), "<+09>-9"},
+    {L("Владивосток (UTC+10)", "Vladivostok (UTC+10)", "Wladiwostok (UTC+10)", "Vladivostok (UTC+10)"), "<+10>-10"},
+    {L("Магадан (UTC+11)", "Magadan (UTC+11)", "Magadan (UTC+11)", "Magadán (UTC+11)"), "<+11>-11"},
+    {L("Камчатка (UTC+12)", "Kamchatka (UTC+12)", "Kamtschatka (UTC+12)", "Kamchatka (UTC+12)"), "<+12>-12"},
     {"UTC", "UTC0"},
   };
   bool known = false;
-  h += "<label>Часовой пояс</label><select name=tzs>";
+  h += String("<label>") + L("Часовой пояс", "Time zone", "Zeitzone", "Zona horaria") + "</label><select name=tzs>";
   for (auto& z : TZS) {
     bool sel = cfg.tz == z[1];
     known |= sel;
     h += String("<option value=\"") + esc(z[1]) + "\"" + (sel ? " selected" : "") + ">" + z[0] + "</option>";
   }
   h += "</select>";
-  field(h, "Своя строка POSIX TZ (необязательно, важнее списка)", "tzc", known ? String() : cfg.tz);
-  h += "<p class=muted>Переход на летнее время в поясах CET, WET и EET учитывается сам.</p>";
-  h += "<h2>Яркость</h2>";
-  auto slider = [&](const char* label, const char* name, int v, int lo) {
+  field(h, L("Своя строка POSIX TZ (необязательно, важнее списка)", "Own POSIX TZ string (optional, overrides the list)",
+             "Eigene POSIX-TZ-Zeichenkette (optional, hat Vorrang)", "Cadena POSIX TZ propia (opcional, tiene prioridad)"), "tzc", known ? String() : cfg.tz);
+  note(L("Переход на летнее время в поясах CET, WET и EET учитывается сам.", "Daylight saving time in CET, WET and EET is automatic.",
+         "Die Sommerzeit in MEZ, WEZ und OEZ wird automatisch berücksichtigt.", "El horario de verano en CET, WET y EET es automático."));
+
+  head(L("Яркость", "Brightness", "Helligkeit", "Brillo"));
+  auto slider = [&](const char* label, const char* name, int v) {
     h += String("<label>") + label + ": <b id=v_" + name + ">" + v + "</b>%</label><input type=range class=rng name=" + name +
-         " min=" + lo + " max=100 value=" + v + " oninput=bri(this)>";
+         " min=1 max=100 value=" + v + " oninput=bri(this)>";
   };
-  slider("Днём", "bday", cfg.briDay, 1);
-  slider("Ночью", "bnight", cfg.briNight, 1);
-  h += "<p class=muted>Часы сразу показывают выбранную яркость на несколько секунд.</p>";
-  h += String("<label class=chk><input type=checkbox name=nclk value=1") + (cfg.nightClock ? " checked" : "") +
-       "> Ночной режим: ночью только тусклые часы, без погоды и новостей</label>"
-       "<p class=muted>Касание сенсора ночью показывает остальные экраны на минуту.</p><div class=row><div>";
-  numField(h, "Ночь с, ч", "nfrom", cfg.nightFrom);
+  slider(L("Днём", "Day", "Tag", "Día"), "bday", cfg.briDay);
+  slider(L("Ночью", "Night", "Nacht", "Noche"), "bnight", cfg.briNight);
+  note(L("Часы сразу показывают выбранную яркость на несколько секунд.", "The clock previews the chosen brightness for a few seconds.",
+         "Die Uhr zeigt die gewählte Helligkeit einige Sekunden lang an.", "El reloj muestra el brillo elegido durante unos segundos."));
+  check("nclk", cfg.nightClock, L("Ночной режим: ночью только тусклые часы, без погоды и новостей", "Night mode: only a dim clock at night, no weather or news",
+                                  "Nachtmodus: nachts nur eine gedimmte Uhr, kein Wetter, keine Nachrichten", "Modo noche: solo un reloj tenue, sin tiempo ni noticias"));
+  note(L("Касание сенсора ночью показывает остальные экраны на минуту.", "A tap on the touch pad at night shows the other screens for a minute.",
+         "Antippen des Sensors zeigt nachts eine Minute lang die anderen Anzeigen.", "Un toque en el sensor por la noche muestra las demás pantallas durante un minuto."));
+  h += "<div class=row><div>";
+  numField(h, L("Ночь с, ч", "Night from, h", "Nacht ab, Uhr", "Noche desde, h"), "nfrom", cfg.nightFrom);
   h += "</div><div>";
-  numField(h, "до, ч", "nto", cfg.nightTo);
-  h += "</div></div><h2>Фон</h2>";
-  h += String("<label class=chk><input type=checkbox name=bga value=1") + (cfg.bgAnim ? " checked" : "") +
-       "> Анимированный фон по погоде: солнце, звёзды, облака, дождь, снег, туман</label>";
-  h += "<label>Цвет фона</label><input type=color name=bgc id=bgc value=\"" + esc(cfg.bgColor) + "\" style=\"height:42px;padding:2px\">"
-       "<div class=sw>";
-  static const char* const SW[][2] = {{"#000000", "Чёрный"}, {"#121417", "Графит"}, {"#0A1322", "Синий"},
-                                       {"#17110B", "Тёплый"}, {"#0B1510", "Зелёный"}, {"#1A0E16", "Сливовый"}};
+  numField(h, L("до, ч", "to, h", "bis, Uhr", "hasta, h"), "nto", cfg.nightTo);
+  h += "</div></div>";
+
+  head(L("Фон", "Background", "Hintergrund", "Fondo"));
+  check("bga", cfg.bgAnim, L("Анимированный фон по погоде: солнце, звёзды, облака, дождь, снег, туман", "Animated weather background: sun, stars, clouds, rain, snow, fog",
+                             "Animierter Wetterhintergrund: Sonne, Sterne, Wolken, Regen, Schnee, Nebel", "Fondo animado según el tiempo: sol, estrellas, nubes, lluvia, nieve, niebla"));
+  h += String("<label>") + L("Цвет фона", "Background colour", "Hintergrundfarbe", "Color de fondo") + "</label><input type=color name=bgc id=bgc value=\"" +
+       esc(cfg.bgColor) + "\" style=\"height:42px;padding:2px\"><div class=sw>";
+  const char* const SW[][2] = {
+    {"#000000", L("Чёрный", "Black", "Schwarz", "Negro")}, {"#121417", L("Графит", "Graphite", "Graphit", "Grafito")},
+    {"#0A1322", L("Синий", "Blue", "Blau", "Azul")}, {"#17110B", L("Тёплый", "Warm", "Warm", "Cálido")},
+    {"#0B1510", L("Зелёный", "Green", "Grün", "Verde")}, {"#1A0E16", L("Сливовый", "Plum", "Pflaume", "Ciruela")}};
   for (auto& c : SW)
-    h += String("<button type=button style=\"background:") + c[0] + "\" onclick=\"document.getElementById('bgc').value='" + c[0] +
-         "'\">" + c[1] + "</button>";
-  h += "</div><p class=muted>Цвет работает и без анимации. Ночью в ночном режиме фон всегда чёрный.</p>";
-  h += "<h2>Wi-Fi</h2>";
-  h += "<label>Сеть</label><input name=ssid id=ssid list=nets value=\"" + esc(cfg.ssid) + "\"><datalist id=nets></datalist>"
-       "<button type=button class=sec onclick=scan()>Найти сети</button><div id=netlist></div>";
-  h += "<label>Пароль (пусто — не менять)</label><input type=password name=pass value=\"\">";
-  h += "<h2>Сеть</h2><p class=muted>Сейчас: IP " + WiFi.localIP().toString() + " · маска " + WiFi.subnetMask().toString() +
-       " · шлюз " + WiFi.gatewayIP().toString() + " · DNS " + WiFi.dnsIP(0).toString() + "</p>";
-  field(h, "Имя в сети (откроется как имя.local)", "host", cfg.hostname);
-  h += String("<div class=radios><label><input type=radio name=ipm value=dhcp onchange=toggleIp()") + (cfg.staticIp ? "" : " checked") +
-       "> Автоматически (DHCP)</label><label><input type=radio name=ipm value=static onchange=toggleIp()" + (cfg.staticIp ? " checked" : "") +
-       "> Статический IP</label></div><div id=st>";
-  field(h, "IP-адрес", "ip", cfg.ip.length() ? cfg.ip : WiFi.localIP().toString());
-  field(h, "Маска", "mask", cfg.mask.length() ? cfg.mask : WiFi.subnetMask().toString());
-  field(h, "Шлюз", "gw", cfg.gw.length() ? cfg.gw : WiFi.gatewayIP().toString());
-  field(h, "DNS 1 (пусто — шлюз)", "dns1", cfg.dns1);
-  field(h, "DNS 2 (пусто — 1.1.1.1)", "dns2", cfg.dns2);
-  h += "<p class=muted>Если со статическим адресом часы пропадут из сети, подержите палец на сенсоре сверху 10 секунд: "
-       "вернётся DHCP и включится сеть настройки.</p></div>";
-  h += "<h2>Доступ</h2><label>Пароль на эту страницу, логин admin (пусто — не менять, «-» — убрать)</label>"
-       "<input type=password name=adm value=\"\">";
-  h += "<button>Сохранить</button></form>";
-  h += "<h2>Прошивка</h2><form method=post action=/update enctype=multipart/form-data>"
-       "<input type=file name=fw accept=.bin><button>Обновить</button></form>"
-       "<p class=muted><a href=/reboot>Перезагрузить</a></p>"
-       "<script>function mv(b,d){const r=b.parentNode,p=r.parentNode;"
+    h += String("<button type=button style=\"background:") + c[0] + "\" onclick=\"document.getElementById('bgc').value='" + c[0] + "'\">" + c[1] + "</button>";
+  h += "</div>";
+  note(L("Цвет работает и без анимации. В ночном режиме фон всегда чёрный.", "The colour works without the animation too. In night mode the background is always black.",
+         "Die Farbe gilt auch ohne Animation. Im Nachtmodus ist der Hintergrund immer schwarz.", "El color funciona también sin animación. En modo noche el fondo es siempre negro."));
+
+  head("Wi-Fi");
+  h += String("<label>") + L("Сеть", "Network", "Netzwerk", "Red") + "</label><input name=ssid id=ssid list=nets value=\"" + esc(cfg.ssid) +
+       "\"><datalist id=nets></datalist><button type=button class=sec onclick=scan()>" + L("Найти сети", "Find networks", "Netzwerke suchen", "Buscar redes") +
+       "</button><div id=netlist></div><label>" + L("Пароль (пусто — не менять)", "Password (empty = keep)", "Passwort (leer = behalten)", "Contraseña (vacío = no cambiar)") +
+       "</label><input type=password name=pass value=\"\">";
+
+  head(L("Сеть", "Network", "Netzwerk", "Red"));
+  h += "<p class=muted>IP " + WiFi.localIP().toString() + " · " + L("маска ", "mask ", "Maske ", "máscara ") + WiFi.subnetMask().toString() + " · " +
+       L("шлюз ", "gateway ", "Gateway ", "puerta de enlace ") + WiFi.gatewayIP().toString() + " · DNS " + WiFi.dnsIP(0).toString() + "</p>";
+  field(h, L("Имя в сети (откроется как имя.local)", "Host name (opens as name.local)", "Hostname (erreichbar als name.local)", "Nombre en la red (se abre como nombre.local)"), "host", cfg.hostname);
+  h += String("<div class=radios><label><input type=radio name=ipm value=dhcp onchange=toggleIp()") + (cfg.staticIp ? "" : " checked") + "> " +
+       L("Автоматически (DHCP)", "Automatic (DHCP)", "Automatisch (DHCP)", "Automática (DHCP)") +
+       "</label><label><input type=radio name=ipm value=static onchange=toggleIp()" + (cfg.staticIp ? " checked" : "") + "> " +
+       L("Статический IP", "Static IP", "Statische IP", "IP fija") + "</label></div><div id=st>";
+  field(h, L("IP-адрес", "IP address", "IP-Adresse", "Dirección IP"), "ip", cfg.ip.length() ? cfg.ip : WiFi.localIP().toString());
+  field(h, L("Маска", "Mask", "Subnetzmaske", "Máscara"), "mask", cfg.mask.length() ? cfg.mask : WiFi.subnetMask().toString());
+  field(h, L("Шлюз", "Gateway", "Gateway", "Puerta de enlace"), "gw", cfg.gw.length() ? cfg.gw : WiFi.gatewayIP().toString());
+  field(h, L("DNS 1 (пусто — шлюз)", "DNS 1 (empty = gateway)", "DNS 1 (leer = Gateway)", "DNS 1 (vacío = puerta de enlace)"), "dns1", cfg.dns1);
+  field(h, L("DNS 2 (пусто — 1.1.1.1)", "DNS 2 (empty = 1.1.1.1)", "DNS 2 (leer = 1.1.1.1)", "DNS 2 (vacío = 1.1.1.1)"), "dns2", cfg.dns2);
+  note(L("Если со статическим адресом часы пропадут из сети, подержите палец на сенсоре сверху 10 секунд: вернётся DHCP и включится сеть настройки.",
+         "If the clock disappears with a static address, hold the touch pad on top for 10 seconds: DHCP returns and the setup hotspot starts.",
+         "Ist die Uhr mit statischer Adresse nicht erreichbar, den Sensor oben 10 Sekunden halten: DHCP kehrt zurück und das Setup-WLAN startet.",
+         "Si el reloj desaparece con una IP fija, mantenga pulsado el sensor superior 10 segundos: vuelve DHCP y se activa la red de configuración."));
+  h += "</div>";
+
+  head(L("Доступ", "Access", "Zugriff", "Acceso"));
+  h += String("<label>") + L("Пароль на эту страницу, логин admin (пусто — не менять, «-» — убрать)", "Password for this page, user admin (empty = keep, “-” = remove)",
+                             "Passwort für diese Seite, Benutzer admin (leer = behalten, „-“ = entfernen)", "Contraseña de esta página, usuario admin (vacío = no cambiar, «-» = quitar)") +
+       "</label><input type=password name=adm value=\"\"><button>" + L("Сохранить", "Save", "Speichern", "Guardar") + "</button></form>";
+
+  head(L("Прошивка", "Firmware", "Firmware", "Firmware"));
+  h += String("<form method=post action=/update enctype=multipart/form-data><input type=file name=fw accept=.bin required><button>") +
+       L("Обновить", "Update", "Aktualisieren", "Actualizar") + "</button></form><p class=muted><a href=/reboot>" + L("Перезагрузить", "Restart", "Neu starten", "Reiniciar") + "</a></p>";
+  h += String("<script>const T=['") + L("Ищу сети…", "Searching…", "Suche…", "Buscando…") + "','" + L("открытая", "open", "offen", "abierta") + "','" +
+       L("Сети не найдены", "No networks found", "Keine Netzwerke gefunden", "No se encontraron redes") + "','" +
+       L("Не удалось найти сети", "Search failed", "Suche fehlgeschlagen", "Error en la búsqueda") + "'];";
+  h += "function mv(b,d){const r=b.parentNode,p=r.parentNode;"
        "if(d<0&&r.previousElementSibling)p.insertBefore(r,r.previousElementSibling);"
        "else if(d>0&&r.nextElementSibling)p.insertBefore(r.nextElementSibling,r)}"
        "function so(){let s='';document.querySelectorAll('#ord .sr').forEach(r=>{const k=r.dataset.k;"
@@ -1577,14 +1783,26 @@ void handleRoot() {
        "clearTimeout(bt);bt=setTimeout(()=>fetch('/bri?v='+e.value),120)}"
        "function toggleIp(){document.getElementById('st').style.display="
        "document.querySelector('input[name=ipm]:checked').value=='static'?'block':'none'}toggleIp();"
-       "function scan(){const l=document.getElementById('netlist');l.textContent='Ищу сети…';"
+       "function scan(){const l=document.getElementById('netlist');l.textContent=T[0];"
        "fetch('/scan').then(r=>r.json()).then(a=>{const d=document.getElementById('nets');d.innerHTML='';l.innerHTML='';"
        "a.forEach(n=>{const o=document.createElement('option');o.value=n.s;d.appendChild(o);"
        "const b=document.createElement('button');b.type='button';b.className='net';"
-       "b.textContent=n.s+'  '+n.r+' dBm'+(n.l?'':'  (открытая)');b.onclick=()=>{document.getElementById('ssid').value=n.s};"
-       "l.appendChild(b)});if(!a.length)l.textContent='Сети не найдены'}).catch(()=>l.textContent='Не удалось найти сети')}"
+       "b.textContent=n.s+'  '+n.r+' dBm'+(n.l?'':'  ('+T[1]+')');b.onclick=()=>{document.getElementById('ssid').value=n.s};"
+       "l.appendChild(b)});if(!a.length)l.textContent=T[2]}).catch(()=>l.textContent=T[3])}"
        "</script></body></html>";
-  web.send(200, "text/html; charset=utf-8", h);
+  flush();
+  size_t total = strlen(PAGE_HEAD);
+  for (auto& x : parts) total += x.length();
+  web.setContentLength(total);
+  web.send(200, "text/html; charset=utf-8", "");
+  outBegin(8000);
+  outSend(web, PAGE_HEAD, strlen(PAGE_HEAD));
+  for (auto& x : parts) outSend(web, x.c_str(), x.length());
+}
+
+// A short message page with an already translated title and body.
+void sendPage(int code, const String& title, const String& body) {
+  web.send(code, "text/html; charset=utf-8", String(FPSTR(PAGE_HEAD)) + "<h1>" + title + "</h1>" + body + "</body></html>");
 }
 
 void handleSave() {
@@ -1601,14 +1819,16 @@ void handleSave() {
   if (wantStatic) {
     IPAddress a, m, g, d;
     String bad;
-    if (!a.fromString(web.arg("ip"))) bad = "IP-адрес";
-    else if (!m.fromString(web.arg("mask"))) bad = "маска";
-    else if (!g.fromString(web.arg("gw"))) bad = "шлюз";
+    if (!a.fromString(web.arg("ip"))) bad = L("IP-адрес", "IP address", "IP-Adresse", "dirección IP");
+    else if (!m.fromString(web.arg("mask"))) bad = L("маска", "mask", "Subnetzmaske", "máscara");
+    else if (!g.fromString(web.arg("gw"))) bad = L("шлюз", "gateway", "Gateway", "puerta de enlace");
     else if (web.arg("dns1").length() && !d.fromString(web.arg("dns1"))) bad = "DNS 1";
     else if (web.arg("dns2").length() && !d.fromString(web.arg("dns2"))) bad = "DNS 2";
     if (bad.length()) {
-      web.send(400, "text/html; charset=utf-8", String(FPSTR(PAGE_HEAD)) + "<h1>Ошибка</h1><p>Неверно указано поле: " + bad +
-                                                    ". Ничего не сохранено.</p><p><a href=/>Назад</a></p>");
+      sendPage(400, L("Ошибка", "Error", "Fehler", "Error"),
+               "<p>" + String(L("Неверно указано поле: ", "Invalid field: ", "Ungültiges Feld: ", "Campo no válido: ")) + bad +
+                   L(". Ничего не сохранено.", ". Nothing was saved.", ". Nichts wurde gespeichert.", ". No se ha guardado nada.") +
+                   "</p><p><a href=/>" + L("Назад", "Back", "Zurück", "Volver") + "</a></p>");
       return;
     }
   }
@@ -1617,7 +1837,7 @@ void handleSave() {
   auto wxSig = [] { return cfg.aemetKey + "|" + cfg.aemetMun + "|" + cfg.aemetStation + "|" + cfg.alertArea + "|" + cfg.alertZone + "|" + cfg.city; };
   auto newsSig = [] { return String(cfg.newsMask) + "|" + cfg.ownFeedName + "|" + cfg.ownFeedUrl; };
   String oldWx = wxSig(), oldNews = newsSig();
-  bool oldRates = cfg.showRates;
+  String oldRates = cfg.showRates ? cfg.pairs : String();
   {
     std::lock_guard<std::mutex> lock(dataMutex);
     if (web.arg("akey").length()) { cfg.aemetKey = web.arg("akey"); cfg.aemetKey.trim(); }
@@ -1633,6 +1853,15 @@ void handleSave() {
       cfg.newsMask = m;
       cfg.ownFeedName = web.arg("nname"); cfg.ownFeedName.trim();
       cfg.ownFeedUrl = web.arg("nurl"); cfg.ownFeedUrl.trim();
+    }
+    if (web.hasArg("pb0")) {
+      String p;
+      for (int n = 0; n < N_PAIRS; n++) {
+        String b = web.arg("pb" + String(n)), q = web.arg("pq" + String(n));
+        if (n) p += ",";
+        if (curIndex(b) >= 0 && curIndex(q) >= 0 && b != q) p += b + "/" + q;
+      }
+      cfg.pairs = p;
     }
   }
   cfg.secClock = num("tclk", cfg.secClock, 3, 3600);
@@ -1689,14 +1918,16 @@ void handleSave() {
   saveSettings();
   if (wxSig() != oldWx) fetchWxNow = true;
   if (newsSig() != oldNews) fetchNewsNow = true;
-  if (cfg.showRates && !oldRates) fetchRatesNow = true;
+  if (cfg.showRates && cfg.pairs != oldRates) fetchRatesNow = true;
   if (netSig() != oldNet || forceAp) {
     String where = cfg.staticIp ? "http://" + cfg.ip + "/" : "http://" + cfg.hostname + ".local/";
-    web.send(200, "text/html; charset=utf-8",
-             String(FPSTR(PAGE_HEAD)) + "<h1>Сохранено</h1><p>Часы перезагружаются и подключаются к сети «" + esc(cfg.ssid) +
-                 "».</p><p>Через минуту откройте <a href=\"" + where + "\">" + where + "</a>" +
-                 (cfg.staticIp ? "" : " или адрес, который выдаст роутер") +
-                 ".</p><p class=muted>Если подключиться не получится, часы снова создадут сеть " + AP_NAME + ".</p>");
+    sendPage(200, L("Сохранено", "Saved", "Gespeichert", "Guardado"),
+             "<p>" + String(L("Часы перезагружаются и подключаются к сети ", "The clock restarts and connects to ", "Die Uhr startet neu und verbindet sich mit ",
+                              "El reloj se reinicia y se conecta a ")) + "<b>" + esc(cfg.ssid) + "</b>.</p><p>" +
+                 L("Через минуту откройте ", "In a minute open ", "Öffnen Sie in einer Minute ", "Dentro de un minuto abra ") + "<a href=\"" + where + "\">" + where + "</a>" +
+                 (cfg.staticIp ? "" : L(" или адрес с экрана часов", " or the address shown on the clock", " oder die auf der Uhr angezeigte Adresse", " o la dirección que muestra el reloj")) +
+                 ".</p><p class=muted>" + L("Если подключиться не получится, часы снова создадут сеть ", "If it cannot connect, the clock opens its hotspot again: ",
+                                            "Klappt die Verbindung nicht, öffnet die Uhr wieder ihr WLAN ", "Si no logra conectarse, el reloj volverá a crear la red ") + AP_NAME + ".</p>");
     delay(800);
     ESP.restart();
   }
@@ -1704,12 +1935,17 @@ void handleSave() {
   web.send(303);
 }
 
+// OTA result: true only when a whole image was received, checked and made bootable. An empty form or
+// a broken upload must not count as success.
+bool updateOk = false;
 void handleUpdateDone() {
   if (!authed()) return;
-  bool ok = !Update.hasError();
-  web.send(200, "text/html; charset=utf-8",
-           String(FPSTR(PAGE_HEAD)) + (ok ? "<h1>Готово</h1><p>Перезагружаюсь…</p>" : "<h1>Ошибка обновления</h1><p>" +
-                                                                                       esc(Update.errorString()) + "</p>"));
+  bool ok = updateOk;
+  updateOk = false;
+  if (ok) sendPage(200, L("Готово", "Done", "Fertig", "Listo"), "<p>" + String(L("Перезагружаюсь…", "Restarting…", "Neustart…", "Reiniciando…")) + "</p>");
+  else sendPage(400, L("Ошибка обновления", "Update failed", "Aktualisierung fehlgeschlagen", "Error de actualización"),
+                "<p>" + (Update.hasError() ? esc(Update.errorString()) : String(L("Файл не получен", "No file received", "Keine Datei empfangen", "No se recibió ningún archivo"))) +
+                    "</p><p><a href=/>" + L("Назад", "Back", "Zurück", "Volver") + "</a></p>");
   if (ok) { delay(500); ESP.restart(); }
 }
 
@@ -1718,11 +1954,13 @@ void handleUpdateUpload() {
   HTTPUpload& up = web.upload();
   esp_task_wdt_reset();
   if (up.status == UPLOAD_FILE_START) {
-    Update.begin(UPDATE_SIZE_UNKNOWN);
+    updateOk = false;
+    if (Update.isRunning()) Update.abort();
+    if (up.filename.length()) Update.begin(UPDATE_SIZE_UNKNOWN);
   } else if (up.status == UPLOAD_FILE_WRITE) {
-    Update.write(up.buf, up.currentSize);
+    if (Update.isRunning()) Update.write(up.buf, up.currentSize);
   } else if (up.status == UPLOAD_FILE_END) {
-    Update.end(true);
+    updateOk = Update.isRunning() && up.totalSize > 0 && Update.end(true);
   } else if (up.status == UPLOAD_FILE_ABORTED) {
     Update.abort();
   }
@@ -1738,6 +1976,16 @@ void webInit() {
     web.send(200, "text/plain", "rebooting");
     delay(300);
     ESP.restart();
+  });
+  web.on("/lang", HTTP_GET, [] {
+    if (!authed()) return;
+    if (web.hasArg("v")) {
+      cfg.lang = constrain(web.arg("v").toInt(), 0, 3);
+      saveSettings();
+      screenGen++;  // redraw at once
+    }
+    web.sendHeader("Location", "/");
+    web.send(303);
   });
   web.on("/bri", HTTP_GET, [] {
     if (!authed()) return;
@@ -1797,17 +2045,18 @@ void webInit() {
     doc["heap"] = ESP.getFreeHeap();
     doc["maxBlock"] = ESP.getMaxAllocHeap();
     doc["minHeap"] = ESP.getMinFreeHeap();
-    doc["maxAlloc"] = ESP.getMaxAllocHeap();
     doc["rssi"] = WiFi.RSSI();
     doc["safe"] = safeMode;
     doc["otaPending"] = otaPending;
     doc["otaValidated"] = otaValidated;
     doc["uptime"] = millis() / 1000;
+    doc["reset"] = (int)esp_reset_reason();  // 1 power, 3 restart, 4 crash, 6 watchdog
     doc["frameMs"] = frameMs;
     doc["touch"] = touchRead(PIN_TOUCH);
-    doc["touchBase"] = touchBase;
+    doc["touchBase"] = lroundf(touchBase);
     doc["ip"] = WiFi.localIP().toString();
     doc["host"] = cfg.hostname;
+    doc["lang"] = cfg.lang;
     {
       std::lock_guard<std::mutex> lock(dataMutex);
       doc["error"] = data.error;
@@ -1916,8 +2165,7 @@ void setup() {
     setBri(cfg.briDay * 255 / 100);
     tft.fillScreen(TFT_BLACK);
 
-    fClock.load(f_clock); fTemp.load(f_temp); fMid.load(f_mid); fH1.load(f_h1); fBody.load(f_body);
-    fSmall.load(f_small); fSmallM.load(f_small_m);
+    fClock.load(f_clock); fMid.load(f_mid); fH1.load(f_h1); fBody.load(f_body);
     iBig.load(i_big); iMid.load(i_mid); iSmall.load(i_small);
 
     strip.setColorDepth(16);
