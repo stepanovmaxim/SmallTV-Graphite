@@ -20,6 +20,11 @@ Interface languages: **English, Deutsch, Español, Русский** (screens and
 Weather and warnings come from AEMET, so they work **for Spain only**. Holidays are those of Gijón, Asturias
 (`HOLIDAYS` and `holidaysOfYear` in `firmware/src/sources.inc`). Clock, news and rates work anywhere.
 
+## Download
+
+Ready-made image: [`build/SmallTV-Graphite-2.8.1.bin`](build/SmallTV-Graphite-2.8.1.bin)
+([SHA-256](build/SmallTV-Graphite-2.8.1.bin.sha256)). See *Install* below.
+
 ## Build
 
 ```
@@ -35,7 +40,8 @@ The image is `firmware/.pio/build/smalltv_pro/firmware.bin`. Fonts are already g
 **At your own risk.** Only the SmallTV-PRO with a classic ESP32 and 8 MB flash is supported; other SmallTV models use
 different chips. A bad flash may need a UART adapter to recover.
 
-1. Open the update page of the stock firmware (`http://<clock address>/update`) and upload `firmware.bin`.
+1. Open the update page of the stock firmware (`http://<clock address>/update`) and upload the image
+   from `build/` (or your own `firmware.bin`).
 2. The partition layout is the same as in the stock firmware. Later updates go through the *Firmware* section of the
    settings page. A new image confirms itself after 90 s with Wi-Fi; if it restarts before that, the previous one is
    booted again.
