@@ -271,6 +271,7 @@ struct Data {
   std::vector<Alert> alerts;
   std::vector<Holiday> hol;
   time_t fetchedAt = 0;
+  bool backup = false;  // the forecast is from Open-Meteo, AEMET does not answer
   String error;  // last fetch error, "" when the last fetch worked
   float usd[48] = {0}, chg[48] = {0};         // per CUR[]: value in USD, 24 h change in % (NAN = unknown)
   time_t ratesAt = 0;
@@ -301,6 +302,7 @@ bool due(uint32_t at) { return (int32_t)(millis() - at) >= 0; }
 void fetchTask(void*) {
   uint32_t nextWx = 0, nextAl = 0, nextNews = 0, nextFiat = 0, nextBtc = 0;
   String holDay;
+  time_t aemetAt = 0, backupAt = 0;  // last good answers
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(500));
     tm t;
@@ -309,6 +311,7 @@ void fetchTask(void*) {
     if (fetchWxNow) {  // maybe another town: forget the old one
       fetchWxNow = false;
       nextWx = nextAl = millis();
+      aemetAt = backupAt = 0;
       std::lock_guard<std::mutex> lock(dataMutex);
       data.hasWeather = false;
       data.tAt = data.rainAt = 0;
@@ -350,13 +353,25 @@ void fetchTask(void*) {
     } else if (due(nextWx)) {
       Weather w;
       String e;
-      bool ok = fetchDaily(w, today, t.tm_hour, e);
+      bool ok = fetchDaily(w, today, t.tm_hour, e), backup = false, hourly = false;
       if (ok) {
         vTaskDelay(pdMS_TO_TICKS(1500));
         String e2;
-        bool hourly = fetchHourly(w, today, t.tm_hour, e2);
+        hourly = fetchHourly(w, today, t.tm_hour, e2);
         vTaskDelay(pdMS_TO_TICKS(1500));
         fetchObservation(w, e2);
+        aemetAt = time(nullptr);
+      } else {
+        // A single failure is no reason to switch: wait until the AEMET data is half an hour old.
+        time_t now = time(nullptr);
+        if (now - aemetAt > 30 * 60 && now - backupAt > 14 * 60) {
+          w = Weather();
+          String e2;
+          backup = hourly = fetchOpenMeteo(w, city, today, e2);
+          if (backup) backupAt = now; else e += " · " + e2;
+        }
+      }
+      if (ok || backup) {
         std::lock_guard<std::mutex> lock(dataMutex);
         time_t now = time(nullptr);
         data.city = city;
@@ -380,6 +395,7 @@ void fetchTask(void*) {
         data.pop = w.pop;
         data.days = w.days;
         data.fetchedAt = now;
+        data.backup = backup;
       }
       errWx = ok ? "" : e;
       nextWx = millis() + (ok ? 15UL : 3UL) * 60 * 1000;
@@ -1572,7 +1588,7 @@ void handleRoot() {
   {
     std::lock_guard<std::mutex> lock(dataMutex);
     nNews = data.news.size();
-    h += data.fetchedAt ? L("Погода обновлена: ", "Weather updated: ", "Wetter aktualisiert: ", "Tiempo actualizado: ") + ago(data.fetchedAt)
+    h += data.fetchedAt ? L("Погода обновлена: ", "Weather updated: ", "Wetter aktualisiert: ", "Tiempo actualizado: ") + ago(data.fetchedAt) + (data.backup ? " (Open-Meteo)" : "")
                         : String(L("Погоды ещё нет", "No weather yet", "Noch kein Wetter", "Aún sin datos del tiempo"));
     if (data.error.length()) h += L(" · ошибка: ", " · error: ", " · Fehler: ", " · error: ") + esc(data.error);
   }
@@ -2061,6 +2077,7 @@ void webInit() {
       std::lock_guard<std::mutex> lock(dataMutex);
       doc["error"] = data.error;
       doc["fetchedAt"] = (long)data.fetchedAt;
+      doc["source"] = data.backup ? "open-meteo" : "aemet";
       doc["news"] = data.news.size();
       doc["weather"] = data.hasWeather;
     }

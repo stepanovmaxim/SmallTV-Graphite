@@ -324,6 +324,21 @@ bool fetchDaily(Weather& w, const String& today, int hour, String& err) {
   return dias.size() > 0;
 }
 
+// Rain line for the next 12 hours from a sorted list of hours, the current one first.
+struct RainHour { String key, hh; bool wet, snow, storm; };
+void rainFromHours(Weather& w, std::vector<RainHour>& hours) {
+  if (hours.size() > 12) hours.resize(12);
+  auto kind = [](const RainHour& h) { return String(h.snow ? "snow" : h.storm ? "storm" : "rain"); };
+  if (!hours.empty() && hours[0].wet) {
+    w.rainKind = kind(hours[0]);
+    w.rainMode = 3;
+    for (auto& h : hours) if (!h.wet) { w.rainMode = 2; w.rainHour = h.hh; break; }
+  } else {
+    for (auto& h : hours)
+      if (h.wet) { w.rainKind = kind(h); w.rainMode = 1; w.rainHour = h.hh; break; }
+  }
+}
+
 // Hourly forecast: the sky / temperature / humidity right now and rain in the next 12 hours.
 bool fetchHourly(Weather& w, const String& today, int hour, String& err) {
   String datos;
@@ -343,8 +358,7 @@ bool fetchHourly(Weather& w, const String& today, int hour, String& err) {
   char hh[3];
   snprintf(hh, sizeof hh, "%02d", hour);
   String cur = today + " " + hh;
-  struct H { String key, hh; bool wet, snow, storm; };
-  std::vector<H> hours;
+  std::vector<RainHour> hours;
   auto at = [](JsonArrayConst arr, const char* p) -> JsonVariantConst {
     for (JsonVariantConst x : arr) if (!strcmp(jstr(x["periodo"]), p)) return x["value"];
     return JsonVariantConst();
@@ -367,20 +381,11 @@ bool fetchHourly(Weather& w, const String& today, int hour, String& err) {
       int sky = 0;
       String icon;
       skyOf(jstr(at(d["estadoCielo"], per)), sky, icon);
-      hours.push_back({key, per, rain + snow >= 0.1f, snow > 0, icon == "storm"});
+      hours.push_back({key, per, rain + snow > 0.07f, snow > 0, icon == "storm"});
     }
   }
-  std::sort(hours.begin(), hours.end(), [](const H& a, const H& b) { return a.key < b.key; });
-  if (hours.size() > 12) hours.resize(12);
-  auto kind = [](const H& h) { return String(h.snow ? "snow" : h.storm ? "storm" : "rain"); };
-  if (!hours.empty() && hours[0].wet) {
-    w.rainKind = kind(hours[0]);
-    w.rainMode = 3;
-    for (auto& h : hours) if (!h.wet) { w.rainMode = 2; w.rainHour = h.hh; break; }
-  } else {
-    for (auto& h : hours)
-      if (h.wet) { w.rainKind = kind(h); w.rainMode = 1; w.rainHour = h.hh; break; }
-  }
+  std::sort(hours.begin(), hours.end(), [](const RainHour& a, const RainHour& b) { return a.key < b.key; });
+  rainFromHours(w, hours);
   return true;
 }
 
@@ -405,6 +410,106 @@ bool fetchObservation(Weather& w, String& err) {
   }
   if (got) w.ok = true;
   return got;
+}
+
+// ---------- Open-Meteo: stands in while AEMET does not answer (no key needed) ----------
+int skyFromWmo(int c) {  // WMO weather code -> AEMET sky code
+  if (c <= 0) return 11;
+  if (c == 1) return 12;
+  if (c == 2) return 13;
+  if (c == 3) return 16;
+  if (c <= 48) return 81;                                      // fog
+  if (c <= 57 || c == 61 || c == 80) return 43;                // drizzle, light rain
+  if (c == 71 || c == 77 || c == 85) return 71;                // light snow
+  if ((c >= 73 && c <= 75) || c == 86) return 35;              // snow
+  if (c >= 95) return 51;                                      // storm
+  return 25;                                                   // rain
+}
+
+String urlEncode(const String& s) {
+  String o;
+  char b[4];
+  for (unsigned char c : s) {
+    if (isalnum(c) || c == '-' || c == '_' || c == '.') o += (char)c;
+    else { snprintf(b, sizeof b, "%%%02X", c); o += b; }
+  }
+  return o;
+}
+
+// Everything in one request: now, rain hours, today and four more days. The place is found by the town name.
+bool fetchOpenMeteo(Weather& w, const String& city, const String& today, String& err) {
+  static String placeFor;
+  static float lat = 0, lon = 0;
+  if (!city.length()) { err = "Open-Meteo: no town"; return false; }
+  if (placeFor != city) {
+    JsonDocument doc;
+    bool parsed = false;
+    int code = httpsGet("https://geocoding-api.open-meteo.com/v1/search?count=1&countryCode=ES&name=" + urlEncode(city), nullptr,
+                        [&](Stream& s) { parsed = !deserializeJson(doc, s); });
+    if (code != 200 || !parsed) { err = code != 200 ? httpErr("Open-Meteo", code) : String("Open-Meteo: bad JSON"); return false; }
+    JsonVariantConst r = doc["results"][0];
+    if (r["latitude"].isNull() || r["longitude"].isNull()) { err = "Open-Meteo: town not found"; return false; }
+    lat = r["latitude"].as<float>();
+    lon = r["longitude"].as<float>();
+    placeFor = city;
+  }
+  JsonDocument doc;
+  bool parsed = false;
+  int code = httpsGet("https://api.open-meteo.com/v1/forecast?latitude=" + String(lat, 3) + "&longitude=" + String(lon, 3) +
+                          "&timezone=auto&forecast_days=5&forecast_hours=13&current=temperature_2m,relative_humidity_2m,weather_code,is_day"
+                          "&hourly=weather_code,precipitation&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                      nullptr, [&](Stream& s) { parsed = !deserializeJson(doc, s); });
+  if (code != 200 || !parsed) { err = code != 200 ? httpErr("Open-Meteo", code) : String("Open-Meteo: bad JSON"); return false; }
+
+  JsonVariantConst cur = doc["current"], dy = doc["daily"], hr = doc["hourly"];
+  auto sky = [](int wmo, bool night, int& code, String& icon) {
+    code = skyFromWmo(wmo);
+    skyOf((String(code) + (night ? "n" : "")).c_str(), code, icon);
+  };
+  if (!cur["temperature_2m"].isNull()) {
+    w.t = lroundf(cur["temperature_2m"].as<float>());
+    w.hum = cur["relative_humidity_2m"] | -1;
+    w.ok = true;
+  }
+  if (!cur["weather_code"].isNull()) sky(cur["weather_code"].as<int>(), (cur["is_day"] | 1) == 0, w.sky, w.icon);
+
+  bool gotToday = false;
+  int n = dy["time"].size();
+  for (int i = 0; i < n; i++) {
+    String date = jstr(dy["time"][i]);
+    if (date < today) continue;
+    int c = 0;
+    String icon;
+    sky(dy["weather_code"][i] | 3, false, c, icon);
+    int mx = lroundf(jnum(dy["temperature_2m_max"][i], 0)), mn = lroundf(jnum(dy["temperature_2m_min"][i], 0));
+    if (date == today) {
+      gotToday = true;
+      w.todaySky = c;
+      w.todayIcon = icon;
+      w.max = mx;
+      w.min = mn;
+      w.pop = dy["precipitation_probability_max"][i] | -1;
+    } else {
+      Day d;
+      d.icon = icon;
+      d.dow = weekdayOf(date);
+      d.max = mx;
+      d.min = mn;
+      w.days.push_back(d);
+    }
+  }
+  if (!gotToday) { err = "Open-Meteo: empty"; return false; }
+
+  // "precipitation" is the sum of the hour that ends at the given time, so the next value is this hour's rain.
+  std::vector<RainHour> hours;
+  int m = hr["time"].size();
+  for (int i = 0; i + 1 < m; i++) {
+    String key = jstr(hr["time"][i]);
+    int c = skyFromWmo(hr["weather_code"][i] | 3);
+    hours.push_back({key, key.substring(11, 13), jnum(hr["precipitation"][i + 1], 0) > 0.05f, c == 71 || c == 35, c == 51});
+  }
+  rainFromHours(w, hours);
+  return true;
 }
 
 // ---------- AEMET warnings: tar archive of CAP XML files ----------

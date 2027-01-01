@@ -11,19 +11,21 @@ Interface languages: **English, Deutsch, Español, Русский** (screens and
 
 - **Clock** with date, current temperature, humidity, next rain and public holidays.
 - **Forecast** for today and the next four days, animated icons and weather background.
+- **Backup forecast** from Open-Meteo when AEMET has not answered for half an hour.
 - **Official AEMET warnings** (yellow, orange, red).
 - **News** from 24 built-in RSS feeds in four languages, plus one feed of your own.
 - **Exchange rates**: up to four pairs from 34 currencies and 8 cryptocurrencies.
 - Screen order, on/off and duration of each screen, time zone, day/night brightness, night mode.
 - Wi-Fi setup hotspot, static IP, optional password for the settings page, update over the air with rollback.
 
-Weather and warnings come from AEMET, so they work **for Spain only**. Holidays are those of Gijón, Asturias
+Weather and warnings come from AEMET, so they work **for Spain only**. The backup forecast finds the place by the town
+name in the settings; warnings have no backup. Holidays are those of Gijón, Asturias
 (`HOLIDAYS` and `holidaysOfYear` in `firmware/src/sources.inc`). Clock, news and rates work anywhere.
 
 ## Download
 
-Ready-made image: [`build/SmallTV-Graphite-2.8.1.bin`](build/SmallTV-Graphite-2.8.1.bin)
-([SHA-256](build/SmallTV-Graphite-2.8.1.bin.sha256)). See *Install* below.
+Ready-made image: [`build/SmallTV-Graphite-2.9.0.bin`](build/SmallTV-Graphite-2.9.0.bin)
+([SHA-256](build/SmallTV-Graphite-2.9.0.bin.sha256)). See *Install* below.
 
 ## Build
 
@@ -72,7 +74,7 @@ Touch pad: a tap shows the next screen, a long touch the connection screen, a 10
 
 ## Credits
 
-Data: [AEMET](https://www.aemet.es) (© AEMET), [open.er-api.com](https://www.exchangerate-api.com),
+Data: [AEMET](https://www.aemet.es) (© AEMET), [Open-Meteo](https://open-meteo.com) (CC BY 4.0), [open.er-api.com](https://www.exchangerate-api.com),
 [CoinGecko](https://www.coingecko.com), Coinbase, and the news sites whose feeds you choose.
 Fonts: [Inter](https://rsms.me/inter/) (SIL OFL 1.1), [Tabler Icons](https://tabler.io/icons) (MIT).
 Libraries: [LovyanGFX](https://github.com/lovyan03/LovyanGFX), [ArduinoJson](https://arduinojson.org).
